@@ -7,12 +7,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
+import httpx
 import pymupdf
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .analysis_tools import difference, extract
+from .assistant import draft_question
 from .demo import FIXTURES, make_pdf
 from .engine import compare
 
@@ -56,7 +59,8 @@ def store_document(db, project, name, role, content):
         with pymupdf.open(stream=content, filetype='pdf') as pdf:
             if pdf.is_encrypted or pdf.page_count == 0 or pdf.page_count > 200:
                 raise ValueError('Use an unencrypted PDF with 1 to 200 pages.')
-            pages = [page.get_text() for page in pdf]
+            extracted = [extract(page) for page in pdf]
+            pages = [text for text, method in extracted]
     except Exception as error:
         raise HTTPException(422, 'PDF could not be read. Use an unencrypted PDF with 1 to 200 pages.') from error
     if role in ('baseline', 'revised') and db.execute('SELECT id FROM documents WHERE project_id=? AND role=?', (project, role)).fetchone():
@@ -64,6 +68,9 @@ def store_document(db, project, name, role, content):
     (DATA / f'{doc_id}.pdf').write_bytes(content)
     db.execute('INSERT INTO documents VALUES (?, ?, ?, ?, ?, ?)', (doc_id, project, name[:180], role, json.dumps(pages), now()))
     audit(db, project, 'Document added', f'{name} · {role}')
+    for number, (_, method) in enumerate(extracted, 1):
+        if method != "pdf":
+            audit(db, project, "Page extraction", f"{name}, page {number}: {method}")
     return doc_id
 
 
@@ -244,6 +251,54 @@ def sample_reply(project: str):
 def export_checklist(project: str):
     data = project_detail(project)
     return JSONResponse(data, headers={'Content-Disposition': 'attachment; filename="plotline-review.json"'})
+
+
+@app.post('/api/projects/{project}/next-revision', status_code=201)
+def next_revision(project: str):
+    with database() as db:
+        require_project(db, project)
+        source = db.execute("SELECT name, location FROM projects WHERE id=?", (project,)).fetchone()
+        documents = read_documents(db, project)
+        if not any(d["role"] == "revised" for d in documents):
+            raise HTTPException(422, "Upload a revised plan before starting a new comparison.")
+        target = uuid.uuid4().hex
+        db.execute("INSERT INTO projects VALUES (?, ?, ?, 0, ?, '{}')",
+                   (target, source["name"] + " · next revision", source["location"], now()))
+        audit(db, target, "Revision comparison created", f"Previous project: {project}")
+        for document in documents:
+            if document["role"] in ("baseline", "reply"):
+                continue
+            role = "baseline" if document["role"] == "revised" else document["role"]
+            store_document(db, target, document["name"], role, (DATA / (document["id"] + ".pdf")).read_bytes())
+        audit(db, project, "Next revision started", f"New project: {target}")
+    return {"id": target}
+
+
+@app.get('/api/projects/{project}/difference/{page}')
+def plan_difference(project: str, page: int):
+    with database() as db:
+        require_project(db, project)
+        plans = {r['role']: DATA / (r['id'] + '.pdf') for r in db.execute(
+            "SELECT role,id FROM documents WHERE project_id=? AND role IN ('baseline','revised')", (project,)
+        )}
+    if len(plans) != 2:
+        raise HTTPException(422, 'Upload both plans first.')
+    try:
+        return Response(difference(plans['baseline'], plans['revised'], page), media_type='image/png')
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+
+
+@app.post('/api/projects/{project}/findings/{finding}/question')
+def question(project: str, finding: str):
+    with database() as db:
+        row = db.execute("SELECT payload FROM findings WHERE project_id=? AND id=?", (project, finding)).fetchone()
+    if not row:
+        raise HTTPException(404, "Finding not found.")
+    try:
+        return draft_question(json.loads(row["payload"]))
+    except (httpx.HTTPError, KeyError, ValueError) as error:
+        raise HTTPException(503, "Local model unavailable. Start Ollama and install the model specified in the setup guide.") from error
 
 
 DIST = Path(__file__).resolve().parents[1] / 'frontend' / 'dist'
