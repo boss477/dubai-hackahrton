@@ -123,7 +123,7 @@ app = FastAPI(title='Plotline API', version='0.1.0', lifespan=lifespan)
 @app.middleware('http')
 async def local_origin(request: Request, call_next):
     origin = request.headers.get('origin')
-    if request.method not in ('GET', 'HEAD', 'OPTIONS') and origin and origin not in ('http://127.0.0.1:5173', 'http://localhost:5173', 'http://127.0.0.1:8000', 'http://localhost:8000'):
+    if request.method not in ('GET', 'HEAD', 'OPTIONS') and origin and origin not in ('http://127.0.0.1:5173', 'http://localhost:5173', 'http://127.0.0.1:8000', 'http://localhost:8000', 'http://127.0.0.1:8001'):
         return JSONResponse({'detail': 'This local prototype accepts requests from its own interface only.'}, 403)
     return await call_next(request)
 
