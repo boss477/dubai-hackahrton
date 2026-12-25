@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ArrowDownToLine, ArrowRight, ArrowUpRight, Check, ChevronDown, CircleCheck, Clock3, FileText, Files, Flag, Layers3, LoaderCircle, Plus, RotateCcw, ScanLine, ShieldCheck, Upload, X } from 'lucide-react';
+import { ArrowDownToLine, ArrowRight, ArrowUpRight, Check, ChevronDown, CircleCheck, Clock3, FileText, Files, Flag, LoaderCircle, Plus, RotateCcw, ScanLine, ShieldCheck, Upload, X } from 'lucide-react';
 import './style.css';
 import { DifferenceViewer } from './DifferenceViewer';
 
@@ -73,7 +73,7 @@ function App() {
 
   return <div className="app-shell">
     <aside className="sidebar">
-      <a className="brand" href="/" aria-label="Plotline home"><span className="brand-icon"><Layers3 size={23}/></span>plotline<span className="brand-dot">.</span></a>
+      <a className="brand" href="/" aria-label="Plotline home"><span className="brand-icon"><img src="/brand/building-2.svg" alt="" width="28" height="28"/></span>plotline<span className="brand-dot">.</span></a>
       <div className="workspace-label">YOUR WORKSPACE </div>
       <nav aria-label="Workspace">{[['Review workspace', ScanLine], ['Documents', Files], ['Activity log', Clock3]].map(([label, Icon]) => <button key={String(label)} className={`nav-item ${tab === label ? 'active' : ''}`} onClick={() => setTab(String(label))}><Icon size={18}/>{String(label)}{label === 'Documents' && <span>{project?.documents.length || 0}</span>}</button>)}</nav>
       <div className="sidebar-card"><ShieldCheck size={24}/><strong>Engineer in control.</strong><p>Evidence to support your review. Every finding needs a human decision.</p><span>PRE-SUBMISSION REVIEW <ArrowUpRight size={12}/></span></div>
