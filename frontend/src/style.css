@@ -70,3 +70,129 @@ h2 { font-size: 22px; letter-spacing: -.8px; font-weight: 600; }
   .finding h3 { font-size: 16px; }
   .source-link, .review-button { font-size: 10px; }
 }
+/* Neo brutalist workspace */
+:root {
+  font-family: "Arial", "Helvetica Neue", sans-serif;
+  color: #171717;
+  background: #f9f4e8;
+  --border: #171717;
+}
+body {
+  background-color: #f9f4e8;
+  background-image: radial-gradient(#17171728 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+h1, h2, h3, .brand {
+  font-family: "Arial Black", "Arial", sans-serif;
+  font-weight: 900;
+  letter-spacing: -1.2px;
+}
+.sidebar {
+  background: #f9e65b;
+  color: #171717;
+  border-right: 3px solid #171717;
+}
+.brand, .brand-icon, .brand-dot { color: #171717; }
+.brand { letter-spacing: -2px; }
+.workspace-label, .workspace-label span { color: #45402c; font-weight: 800; }
+.nav-item {
+  color: #171717;
+  font-weight: 800;
+  border: 2px solid transparent;
+  border-radius: 0;
+}
+.nav-item.active, .nav-item:hover {
+  background: #fff;
+  color: #171717;
+  border-color: #171717;
+  box-shadow: 4px 4px 0 #171717;
+}
+.nav-item > span { background: #171717; color: #fff; border-radius: 0; }
+.sidebar-card, .sidebar-bottom { border-color: #171717; }
+.sidebar-card {
+  background: #b8a6ff;
+  border: 2px solid #171717;
+  border-radius: 0;
+  box-shadow: 4px 4px 0 #171717;
+}
+.sidebar-card strong, .sidebar-card p, .sidebar-card > span,
+.sidebar-card > svg, .sidebar-bottom small { color: #171717; }
+.avatar { background: #fff; border: 2px solid #171717; border-radius: 0; }
+.online-dot, .local-badge span { background: #29a363; }
+.topbar {
+  background: #fff;
+  border-bottom: 3px solid #171717;
+}
+.breadcrumb, .breadcrumb select, .local-badge { color: #171717; font-weight: 700; }
+h1 { font-size: clamp(34px, 4vw, 58px); line-height: 1.05; }
+h2 { font-size: 24px; }
+.eyebrow { color: #171717; font-weight: 900; }
+.eyebrow > span, .version-label, .version-label.new, .count, .status {
+  border: 2px solid #171717;
+  border-radius: 0;
+  background: #f9e65b;
+  color: #171717;
+  font-weight: 800;
+}
+.metrics > div, .panel, .modal, .plan, .demo-strip {
+  border: 2px solid #171717;
+  border-radius: 0;
+  box-shadow: 5px 5px 0 #171717;
+}
+.metrics > div:nth-child(1) { background: #b8a6ff; }
+.metrics > div:nth-child(2) { background: #ffabca; }
+.metrics > div:nth-child(3) { background: #adeda9; }
+.metrics strong, .metrics p, .metric-hint { color: #171717; font-weight: 800; }
+.metric-icon, .metric-icon.amber, .metric-icon.green {
+  border: 2px solid #171717;
+  border-radius: 0;
+  background: #fff;
+  color: #171717;
+}
+.metric-hint { background: #fff; border: 1px solid #171717; border-radius: 0; }
+.button, .button.primary, .button.small {
+  border: 2px solid #171717;
+  border-radius: 0;
+  background: #fff;
+  color: #171717;
+  font-weight: 800;
+  box-shadow: 3px 3px 0 #171717;
+}
+.button.primary { background: #f9e65b; }
+.button:hover:not(:disabled), .button.primary:hover:not(:disabled) {
+  background: #b8a6ff;
+  border-color: #171717;
+}
+.button:active:not(:disabled) { transform: translate(2px, 2px); box-shadow: 1px 1px 0 #171717; }
+.plan-heading { background: #e8e2ff; border-bottom: 2px solid #171717; }
+.plan-preview { background: #fff; }
+.plan-caption { color: #171717; border-top: 2px solid #171717; font-weight: 700; }
+.change-strip { border-top: 2px solid #171717; margin-top: 16px; }
+.tabs button, .tabs button.selected {
+  border: 2px solid #171717;
+  border-radius: 0;
+  color: #171717;
+  font-weight: 800;
+}
+.tabs button.selected { background: #f9e65b; }
+.finding h3 { font-weight: 900; }
+.status { background: #ffabca; }
+.status.resolved { background: #adeda9; color: #171717; }
+.evidence-quote {
+  border: 2px solid #171717;
+  background: #f9f4e8;
+  color: #171717;
+}
+.source-link, .review-button, .text-button, .owner { color: #242424; font-weight: 700; }
+.demo-strip { background: #b8a6ff; }
+.modal input:not([type=checkbox]):not([type=file]), .modal select, .modal textarea,
+.file-input, .resolution, .alert {
+  border: 2px solid #171717;
+  border-radius: 0;
+}
+.modal-backdrop { backdrop-filter: none; background: #17171788; }
+.modal { background: #fffdf6; box-shadow: 8px 8px 0 #171717; }
+@media(max-width: 650px) {
+  .metrics > div, .panel, .demo-strip { box-shadow: 3px 3px 0 #171717; }
+  h2 { font-size: 19px; }
+}
