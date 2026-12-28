@@ -1,129 +1,429 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ArrowDownToLine, ArrowRight, ArrowUpRight, Check, ChevronDown, CircleCheck, Clock3, FileText, Files, Flag, LoaderCircle, Plus, RotateCcw, ScanLine, ShieldCheck, Upload, X } from 'lucide-react';
+import {
+  LayoutDashboard, Layers, Dna, Users, Compass, ClipboardCheck,
+  Network, BarChart3, LoaderCircle, X, ShieldCheck, Plus,
+} from 'lucide-react';
 import './style.css';
-import { DifferenceViewer } from './DifferenceViewer';
+import { api, jsonPost } from './api';
+import type {
+  V2Workspace, ChangesResponse, ApprovalCondition, CommunityImpactResponse,
+  ScenarioResult, AgentRun,
+} from './types';
+import { OverviewView } from './views/OverviewView';
+import { DesignWorkspaceView } from './views/DesignWorkspaceView';
+import { ApprovalDnaView } from './views/ApprovalDnaView';
+import { CommunityImpactView } from './views/CommunityImpactView';
+import { DesignAlternativesView } from './views/DesignAlternativesView';
+import { CoordinationCentreView } from './views/CoordinationCentreView';
+import { ProjectMemoryView } from './views/ProjectMemoryView';
+import { BenchmarkView } from './views/BenchmarkView';
+import { PdfEvidenceModal } from './components/PdfEvidenceModal';
 
-type Document = { id: string; name: string; role: string; page_count: number; has_text: boolean };
-type Finding = { id: string; title: string; detail: string; owner: string; document_id: string; page: number; quote: string; status: string; note: string; reply_id: string | null; baseline_id: string; revised_id: string; baseline_page: number; revised_page: number };
-type Project = { id: string; name: string; location: string; demo: number; documents: Document[]; findings: Finding[]; analysis: { change?: string; warnings?: string[]; reviewed_at?: string }; events: { id: string; action: string; detail: string; created_at: string }[] };
-type Summary = Pick<Project, 'id' | 'name'>;
-const roles: Record<string, string> = { baseline: 'Baseline plan', revised: 'Revised plan', road: 'Road drawing', utility: 'Utility letter', supporting: 'Supporting document', reply: 'Review reply' };
-const fileURL = (id: string, page = 1) => `/api/documents/${id}/file#page=${page}&toolbar=0&navpanes=0&view=FitH`;
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/api${path}`, init);
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    throw new Error(typeof body.detail === 'string' ? body.detail : `Request failed (${response.status}). Check your inputs and try again.`);
-  }
-  return response.json();
+interface ProjectListItem {
+  id: string;
+  name: string;
+  active_revision_id: string;
+  is_demo: number;
 }
-const json = (data: unknown, method = 'POST') => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
 
 function App() {
-  const [projects, setProjects] = useState<Summary[]>([]);
-  const [project, setProject] = useState<Project | null>(null);
-  const [tab, setTab] = useState('Review workspace');
-  const [modal, setModal] = useState<'upload' | 'new' | 'decision' | null>(null);
-  const [evidence, setEvidence] = useState<{ id: string; page: number } | null>(null);
-  const [selected, setSelected] = useState<Finding | null>(null);
-  const [filter, setFilter] = useState('all');
+  const [tab, setTab] = useState('overview');
+  const [projects, setProjects] = useState<ProjectListItem[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string>('');
+  const [workspace, setWorkspace] = useState<V2Workspace | null>(null);
+  const [changes, setChanges] = useState<ChangesResponse | null>(null);
+  const [conditions, setConditions] = useState<ApprovalCondition[]>([]);
+  const [staleDocs, setStaleDocs] = useState<any[]>([]);
+  const [impact, setImpact] = useState<CommunityImpactResponse | null>(null);
+  const [scenario, setScenario] = useState<ScenarioResult | null>(null);
+  const [agentRuns, setAgentRuns] = useState<AgentRun[]>([]);
+  const [memory, setMemory] = useState<any>(null);
+  const [regulatory, setRegulatory] = useState<any>(null);
+  const [benchmark, setBenchmark] = useState<any>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [uploadRole, setUploadRole] = useState('supporting');
-  const [file, setFile] = useState<File | null>(null);
-  const [name, setName] = useState('');
-  const [note, setNote] = useState('');
-  const [reply, setReply] = useState('');
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [confirmed, setConfirmed] = useState(false);
+  const [pdfModal, setPdfModal] = useState<{ id: string; title?: string; page: number } | null>(null);
+  const [newProjOpen, setNewProjOpen] = useState(false);
+  const [newProjName, setNewProjName] = useState('');
+  const refreshSeqRef = useRef(0);
 
-  async function refresh(id?: string) {
-    const list = await api<Summary[]>('/projects');
+  async function refreshAll(targetId?: string) {
+    const seq = ++refreshSeqRef.current;
+    await api('/api/v2/demo/ensure', { method: 'POST' });
+    const list = await api<ProjectListItem[]>('/api/v2/projects');
+    if (seq !== refreshSeqRef.current) return;
     setProjects(list);
-    const target = id || project?.id || list[0]?.id;
-    if (target) setProject(await api<Project>(`/projects/${target}`));
+    const pid = targetId || activeProjectId || list[0]?.id;
+    if (!pid) return;
+    if (pid !== activeProjectId) {
+      setActiveProjectId(pid);
+      setScenario(null);
+    }
+    const [ws, chg, dna, imp, runs, mem, reg, scns, bench] = await Promise.all([
+      api<V2Workspace>(`/api/v2/projects/${pid}`),
+      api<ChangesResponse>(`/api/v2/projects/${pid}/changes`).catch(() => null),
+      api<{ conditions: ApprovalCondition[]; stale_supporting_documents: any[] }>(`/api/v2/projects/${pid}/approval-dna`).catch(() => ({ conditions: [], stale_supporting_documents: [] })),
+      api<CommunityImpactResponse>(`/api/v2/projects/${pid}/community-impact`).catch(() => null),
+      api<AgentRun[]>(`/api/v2/projects/${pid}/agent/runs`).catch(() => []),
+      api<any>(`/api/v2/projects/${pid}/memory`).catch(() => null),
+      api<any>('/api/v2/regulatory').catch(() => null),
+      api<ScenarioResult[]>(`/api/v2/projects/${pid}/scenarios`).catch(() => []),
+      api<any>('/api/v2/benchmark/latest').catch(() => null),
+    ]);
+    if (seq !== refreshSeqRef.current) return;
+    setWorkspace(ws);
+    setChanges(chg);
+    setConditions(dna.conditions || []);
+    setStaleDocs(dna.stale_supporting_documents || []);
+    setImpact(imp);
+    setAgentRuns(runs);
+    setMemory(mem);
+    setRegulatory(reg);
+    setScenario(scns.length ? scns[0] : null);
+    if (bench && bench.systems) setBenchmark(bench);
   }
-  useEffect(() => { refresh().catch(e => setError(e.message)); }, []);
+
+  useEffect(() => {
+    refreshAll().catch(e => setError(e instanceof Error ? e.message : 'Unable to connect to Plotline API.'));
+  }, []);
+
   useEffect(() => {
     if (!notice) return;
-    const timer = setTimeout(() => setNotice(''), 6000);
-    return () => clearTimeout(timer);
+    const t = setTimeout(() => setNotice(''), 5500);
+    return () => clearTimeout(t);
   }, [notice]);
-  useEffect(() => {
-    const close = (event: KeyboardEvent) => { if (event.key === 'Escape' && !busy) { setModal(null); setEvidence(null); } };
-    window.addEventListener('keydown', close);
-    return () => window.removeEventListener('keydown', close);
-  }, [busy]);
-  async function act(work: () => Promise<void>) {
-    setBusy(true); setError('');
-    try { await work(); } catch (e) { setError(e instanceof Error ? e.message : 'Something went wrong.'); }
-    finally { setBusy(false); }
-  }
-  function openDecision(finding: Finding) {
-    setSelected(finding); setNote(''); setReply(''); setConfirmed(false); setModal('decision');
-  }
-  const open = project?.findings.filter(f => f.status === 'open').length || 0;
-  const resolved = project?.findings.filter(f => f.status === 'resolved').length || 0;
-  const baseline = project?.documents.find(d => d.role === 'baseline');
-  const revised = project?.documents.find(d => d.role === 'revised');
-  const replies = project?.documents.filter(d => d.role === 'reply') || [];
-  const shown = project?.findings.filter(f => filter === 'all' || f.status === filter) || [];
 
-  return <div className="app-shell">
-    <aside className="sidebar">
-      <a className="brand" href="/" aria-label="Plotline home"><span className="brand-icon"><img src="/brand/building-2.svg" alt="" width="28" height="28"/></span>plotline<span className="brand-dot">.</span></a>
-      <div className="workspace-label">YOUR WORKSPACE </div>
-      <nav aria-label="Workspace">{[['Review workspace', ScanLine], ['Documents', Files], ['Activity log', Clock3]].map(([label, Icon]) => <button key={String(label)} className={`nav-item ${tab === label ? 'active' : ''}`} onClick={() => setTab(String(label))}><Icon size={18}/>{String(label)}{label === 'Documents' && <span>{project?.documents.length || 0}</span>}</button>)}</nav>
-      <div className="sidebar-card"><ShieldCheck size={24}/><strong>Engineer in control.</strong><p>Evidence to support your review. Every finding needs a human decision.</p><span>PRE-SUBMISSION REVIEW <ArrowUpRight size={12}/></span></div>
-      <div className="sidebar-bottom"><div className="avatar">PE</div><div><strong>Project engineer</strong><small>Local workspace</small></div><span className="online-dot"/></div>
-    </aside>
-    <div className="main-shell">
-      <header className="topbar"><div className="breadcrumb">Projects <span>/</span><select aria-label="Select project" value={project?.id || ''} disabled={busy} onChange={e => void act(async () => { await refresh(e.target.value); setEvidence(null); setFilter('all'); })}>{projects.map(p => <option value={p.id} key={p.id}>{p.name}</option>)}</select><ChevronDown size={13}/></div><div className="top-actions"><span className="local-badge"><span/>Local prototype</span><button className="button small" disabled={busy} onClick={() => { setName(''); setModal('new'); }}><Plus size={15}/>New project</button></div></header>
-      <main>
-        {error && <div role="alert" className="alert error">{error}<button aria-label="Dismiss error" onClick={() => setError('')}><X size={16}/></button></div>}
-        {notice && <div role="status" className="alert success">{notice}<button aria-label="Dismiss notification" onClick={() => setNotice('')}><X size={16}/></button></div>}
-        {!project ? <div className="empty"><LoaderCircle className="spin"/><h2>Opening your workspace</h2><p>Start the API on port 8000 if this takes longer than a moment.</p><button className="button" onClick={() => void act(() => refresh())}>Retry connection</button></div> : <>
-          <div className="page-heading"><div><div className="eyebrow">DESIGN CHANGE REVIEW {project.demo ? <span>FICTIONAL DEMO</span> : null}</div><h1>{project.name}</h1><p>{project.location} <span className="dot-sep">·</span> Document coordination before submission</p></div><button className="button primary" disabled={busy} onClick={() => { setFile(null); setUploadRole(!baseline ? 'baseline' : !revised ? 'revised' : 'supporting'); setModal('upload'); }}><Upload size={16}/>Add documents</button></div>
-          <div className="metrics"><div><span className="metric-icon"><Files size={20}/></span><div><strong>{String(project.documents.length).padStart(2, '0')}</strong><p>Documents in review</p></div></div><div><span className="metric-icon amber"><Flag size={20}/></span><div><strong>{String(open).padStart(2, '0')}</strong><p>Open review items</p></div><span className="metric-hint">{open ? 'Needs attention' : 'No open items'}</span></div><div><span className="metric-icon green"><CircleCheck size={20}/></span><div><strong>{String(resolved).padStart(2, '0')}</strong><p>Engineer-confirmed items</p></div></div></div>
-          {tab === 'Review workspace' && <>
-            <section className="comparison panel"><div className="section-heading"><div><div className="eyebrow">PLAN COMPARISON</div><h2>Plan comparison</h2></div><button className="button" disabled={busy || !baseline || !revised} onClick={() => void act(async () => { await api(`/projects/${project.id}/review`, { method: 'POST' }); await refresh(); setNotice('Text review complete. Check the evidence and limitations below.'); })}>{busy ? <LoaderCircle className="spin" size={15}/> : <ScanLine size={15}/>}Run text review</button></div>
-              <div className="plan-grid">{[[baseline, 'BASELINE', 'Earlier submission'], [revised, 'REVISED', 'Updated design']].map(([document, label, subtitle], index) => { const d = document as Document | undefined; return <div className="plan" key={index}><div className="plan-heading"><span className={`version-label ${index ? 'new' : ''}`}>{String(label)}</span><span>{String(subtitle)}</span>{d && <button aria-label={`Open ${label} PDF`} onClick={() => setEvidence({ id: d.id, page: 1 })}><ArrowUpRight size={16}/></button>}</div>{d ? <button className="plan-preview" aria-label={`Inspect ${label} plan`} onClick={() => setEvidence({ id: d.id, page: 1 })}><img alt={`${label} plan, page 1`} src={`/api/documents/${d.id}/pages/1`}/></button> : <button className="plan-empty" onClick={() => { setUploadRole(index ? 'revised' : 'baseline'); setFile(null); setModal('upload'); }}><Plus size={24}/>Upload {String(label).toLowerCase()} plan</button>}<div className="plan-caption"><FileText size={13}/><span>{d?.name || 'No plan uploaded'}</span><small>{d ? `${d.page_count} page${d.page_count > 1 ? 's' : ''}` : 'PDF'}</small></div></div>; })}</div>
-              {baseline && revised && <DifferenceViewer key={project.id} projectId={project.id} pages={Math.min(baseline.page_count, revised.page_count)}/> }
-              <div className="change-strip"><span><ArrowRight size={16}/><strong>{project.analysis.change || 'Add two plans to begin comparison'}</strong></span><small>Text rules · visual geometry not evaluated</small></div>
-            </section>
-            <section className="findings-section"><div className="section-heading"><div><div className="eyebrow">REVIEW FINDINGS</div><h2>Review checklist <span className="count">{project.findings.length}</span></h2></div><a className="text-button" href={`/api/projects/${project.id}/export`} download><ArrowDownToLine size={15}/>Export review</a></div>
-              <div className="checklist-tools"><div className="tabs" aria-label="Filter findings">{[['all', 'All items', project.findings.length], ['open', 'Open', open], ['resolved', 'Resolved', resolved]].map(([value, label, total]) => <button key={value} className={filter === value ? 'selected' : ''} onClick={() => setFilter(String(value))}>{label}<span>{total}</span></button>)}</div><span className="muted">Nothing is cleared automatically</span></div>
-              <div className="findings">{shown.map((finding, i) => { const doc = project.documents.find(d => d.id === finding.document_id); return <article className={`finding panel ${finding.status}`} key={finding.id}><div className="finding-number">{String(i + 1).padStart(2, '0')}</div><div className="finding-body"><div className="finding-top"><span className={`status ${finding.status}`}>{finding.status === 'open' ? <Flag size={11}/> : <Check size={12}/>}{finding.status === 'open' ? 'REVIEW REQUIRED' : 'ENGINEER CONFIRMED'}</span><span className="owner">{finding.owner}</span></div><h3>{finding.title}</h3><p>{finding.detail}</p><div className="evidence-quote">“{finding.quote}”</div><div><button className="text-button" disabled={busy} onClick={() => void act(async () => {
-                    const draft = await api<{question: string}>(`/projects/${project.id}/findings/${finding.id}/question`, {method: 'POST'});
-                    setDrafts(previous => ({...previous, [finding.id]: draft.question}));
-                  })}>Draft a review question</button>
-                  {drafts[finding.id] && <p className="evidence-quote"><strong>AI draft for engineer review</strong> · {drafts[finding.id]}</p>}
-                  </div><div className="finding-footer"><button className="source-link" onClick={() => setEvidence({ id: finding.document_id, page: finding.page })}><FileText size={14}/>{doc?.name} <span>p. {finding.page}</span><ArrowUpRight size={13}/></button><button className="review-button" disabled={busy} onClick={() => openDecision(finding)}>{finding.status === 'open' ? 'Review & resolve' : 'View / reopen'}<ArrowRight size={14}/></button></div>{finding.status === 'resolved' && <div className="resolution"><CircleCheck size={14}/><span>{finding.note}</span>{finding.reply_id && <button className="text-button" onClick={() => setEvidence({ id: finding.reply_id!, page: 1 })}>View reply</button>}</div>}</div></article>; })}{!shown.length && <div className="empty panel"><ScanLine size={30}/><h3>{project.analysis.reviewed_at ? 'No items in this view' : 'Your first review starts with two plans'}</h3><p>{project.analysis.reviewed_at ? 'A rule-based review cannot establish that a submission is complete or approved.' : 'Add baseline and revised plans, then supporting drawings and letters.'}</p></div>}</div>
-            </section>
-            {project.demo && <div className="demo-strip"><div><span className="eyebrow">TRY THE DEMO</span><strong>A reply arrives from the roads team.</strong><p>Add a fictional reply, then confirm only the road finding. The utility item stays open.</p></div><button className="button" disabled={busy} onClick={() => void act(async () => { if (replies.some(d => d.name === 'Simulated roads reply.pdf')) { setTab('Documents'); setNotice('The simulated reply is already in your documents.'); return; } await api(`/projects/${project.id}/sample-reply`, { method: 'POST' }); await refresh(); setNotice('Sample reply added. Open the road finding to review and confirm it.'); })}><Plus size={15}/>Add sample reply</button></div>}
-          </>}
-          {tab === 'Documents' && <section className="panel document-panel"><div className="section-heading"><div><div className="eyebrow">PROJECT EVIDENCE</div><h2>Document register</h2></div><span className="muted">PDF · up to 20 MB / 200 pages each</span></div>{revised && <button className="button" disabled={busy} onClick={() => void act(async () => {
-              const next = await api<{id: string}>(`/projects/${project.id}/next-revision`, {method: 'POST'});
-              await refresh(next.id);
-              setTab('Review workspace');
-              setNotice('Previous revised plan copied as baseline. Upload the new revision to compare.');
-            })}>Start next revision</button>}<div className="document-table"><div className="document-row table-head"><span>DOCUMENT</span><span>ROLE</span><span>PAGES</span><span>TEXT</span><span/></div>{project.documents.map(d => <div className="document-row" key={d.id}><span><FileText size={18}/>{d.name}</span><span className="role-tag">{roles[d.role]}</span><span>{d.page_count}</span><span className={d.has_text ? 'text-ready' : 'text-warning'}>{d.has_text ? 'Extracted' : 'Review / OCR needed'}</span><button className="text-button" onClick={() => setEvidence({ id: d.id, page: 1 })}>Open<ArrowUpRight size={14}/></button></div>)}</div>{!project.documents.length && <div className="empty"><Files size={30}/><h3>No documents yet</h3><p>Use Add documents to start your project.</p></div>}</section>}
-          {tab === 'Activity log' && <section className="panel activity-panel"><div className="section-heading"><div><div className="eyebrow">REVIEW HISTORY</div><h2>Every action, recorded.</h2></div><span className="muted">Local audit trail</span></div>{project.events.map(event => <div className="event" key={event.id}><span className="event-dot"/><div><strong>{event.action}</strong><p>{event.detail}</p></div><time>{new Date(event.created_at).toLocaleString()}</time></div>)}</section>}
-          <div className="limitations"><ShieldCheck size={18}/><div><strong>Review support. Authority decisions stay with the authority.</strong><p>This foundation checks explicit drawing references and left/right labels in PDF text. It does not evaluate geometry, validate approvals, or determine regulatory requirements. English OCR runs on image-only pages. Verify recognized text against the original sheet.</p>{project.analysis.warnings?.map((w, i) => <p className="warning" key={i}>{w}</p>)}</div></div>
-          <footer><span>PLOTLINE <span className="dot-sep">/</span> Clearer documents. Better coordination.</span><span>Foundation v0.1 · Stored on this computer</span></footer>
-        </>}
-      </main>
+  async function act(fn: () => Promise<void>) {
+    setBusy(true);
+    setError('');
+    try {
+      await fn();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Operation failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const openFindingsCount = workspace?.findings.filter(f => !['resolved_by_engineer', 'superseded'].includes(f.verification_status)).length || 0;
+  const openTasksCount = workspace?.tasks.filter(t => t.status !== 'resolved_by_engineer').length || 0;
+
+  const navItems = [
+    { id: 'overview', label: 'Project Overview', icon: LayoutDashboard },
+    { id: 'workspace', label: 'Design Workspace', icon: Layers, badge: changes?.undeclared_count || undefined, alert: (changes?.undeclared_count || 0) > 0 },
+    { id: 'dna', label: 'Approval DNA', icon: Dna, badge: openFindingsCount || undefined, alert: openFindingsCount > 0 },
+    { id: 'impact', label: 'Community Impact', icon: Users },
+    { id: 'alternatives', label: 'Design Alternatives', icon: Compass },
+    { id: 'coordination', label: 'Coordination Centre', icon: ClipboardCheck, badge: openTasksCount || undefined },
+    { id: 'memory', label: 'Project Memory', icon: Network },
+    { id: 'benchmark', label: 'PlotBench Metrics', icon: BarChart3 },
+  ];
+
+  return (
+    <div className="pl-shell">
+      <aside className="pl-sidebar">
+        <div className="pl-brand">
+          <div className="pl-brand-mark">
+            <img src="/brand/building-2.svg" alt="" width="19" height="19" style={{ filter: 'brightness(0) invert(1)' }} />
+          </div>
+          <div className="pl-brand-text">
+            <div>Plotline</div>
+            <div className="pl-brand-sub">Dubai Societal AI</div>
+          </div>
+        </div>
+
+        <div className="pl-nav-group-label">Engineering Workspace</div>
+        <nav aria-label="Primary navigation">
+          {navItems.map(item => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                className={`pl-nav-btn ${tab === item.id ? 'active' : ''}`}
+                onClick={() => setTab(item.id)}
+              >
+                <Icon size={17} />
+                <span className="pl-nav-label">{item.label}</span>
+                {item.badge !== undefined && (
+                  <span className={`pl-nav-badge ${item.alert ? 'alert' : ''}`}>{item.badge}</span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="pl-sidebar-footer">
+          <span className="pl-category-pill">Best Societal AI Agent</span>
+          <div style={{ lineHeight: 1.45 }}>
+            <ShieldCheck size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+            Engineer remains in control. All authority replies are fictional demos.
+          </div>
+        </div>
+      </aside>
+
+      <div className="pl-main-wrap">
+        <header className="pl-topbar">
+          <div className="pl-topbar-left">
+            <select
+              className="pl-select"
+              style={{ width: 280, padding: '5px 8px' }}
+              aria-label="Select active project"
+              value={activeProjectId}
+              disabled={busy}
+              onChange={e => void act(() => refreshAll(e.target.value))}
+            >
+              {projects.map(p => (
+                <option key={p.id} value={p.id}>{p.name} ({p.active_revision_id})</option>
+              ))}
+            </select>
+            <button className="pl-btn sm" disabled={busy} onClick={() => setNewProjOpen(true)}>
+              <Plus size={13} /> New Project
+            </button>
+          </div>
+          <div className="pl-topbar-right">
+            {workspace && (
+              <span className="pl-badge neutral">{workspace.project.is_demo ? 'Synthetic Demo Mode' : 'Custom Project'}</span>
+            )}
+            {workspace && (() => {
+              const st = (workspace.ai_provider as { status?: string }).status || 'not_configured';
+              const badge = st === 'available' || st === 'inference_succeeded'
+                ? { text: 'Model-Assisted Ready', cls: 'ok' }
+                : st === 'configured_unverified'
+                  ? { text: 'Model Configured (Unverified)', cls: 'warn' }
+                  : st === 'disabled'
+                    ? { text: 'Model Assistance Disabled', cls: 'neutral' }
+                    : st === 'health_check_failed' || st === 'inference_failed'
+                      ? { text: 'Provider Fallback', cls: 'err' }
+                      : { text: 'Deterministic Offline', cls: 'neutral' };
+              return <span className={`pl-badge ${badge.cls}`}>{badge.text}</span>;
+            })()}
+          </div>
+        </header>
+
+        <main className="pl-content">
+          {error && (
+            <div className="pl-banner err" role="alert">
+              <span style={{ flex: 1 }}>{error}</span>
+              <button aria-label="Dismiss error" onClick={() => setError('')}><X size={15} /></button>
+            </div>
+          )}
+          {notice && (
+            <div className="pl-banner info" role="status">
+              <span style={{ flex: 1 }}>{notice}</span>
+              <button aria-label="Dismiss notice" onClick={() => setNotice('')}><X size={15} /></button>
+            </div>
+          )}
+
+          {!workspace ? (
+            <div className="pl-card" style={{ textAlign: 'center', padding: 48 }}>
+              <LoaderCircle className="pl-spin" size={28} color="var(--accent)" />
+              <h2 style={{ marginTop: 12 }}>Loading Plotline workspace…</h2>
+              <p className="pl-muted" style={{ marginTop: 6 }}>Ensure FastAPI is running on port 8000.</p>
+            </div>
+          ) : (
+            <>
+              {tab === 'overview' && (
+                <OverviewView
+                  workspace={workspace}
+                  impact={impact}
+                  changes={changes}
+                  scenario={scenario}
+                  benchmark={benchmark}
+                  busy={busy}
+                  onNavigate={setTab}
+                  onActivateRevision={revId => void act(async () => {
+                    await api(`/api/v2/projects/${activeProjectId}/revisions/activate`, jsonPost({ revision_id: revId, run_agent: true }));
+                    await refreshAll(activeProjectId);
+                    setNotice(`Activated ${revId} — ran geometry diff, Approval DNA reassessment, and agent investigation.`);
+                  })}
+                  onResetDemo={() => void act(async () => {
+                    await api('/api/v2/demo/reset', { method: 'POST' });
+                    setScenario(null);
+                    await refreshAll(activeProjectId);
+                    setNotice('Fictional demo project reset to baseline REV-06.');
+                  })}
+                  onOpenDoc={(id, title) => setPdfModal({ id, title, page: 1 })}
+                />
+              )}
+
+              {tab === 'workspace' && (
+                <DesignWorkspaceView
+                  workspace={workspace}
+                  changes={changes}
+                  agentRuns={agentRuns}
+                  busy={busy}
+                  onActivateRevision={revId => void act(async () => {
+                    await api(`/api/v2/projects/${activeProjectId}/revisions/activate`, jsonPost({ revision_id: revId, run_agent: true }));
+                    await refreshAll(activeProjectId);
+                    setNotice(`Activated ${revId} and updated Approval DNA.`);
+                  })}
+                  onRunAgent={goal => void act(async () => {
+                    const body = goal ? { goal } : {};
+                    const run = await api<AgentRun>(`/api/v2/projects/${activeProjectId}/agent/investigate`, jsonPost(body));
+                    await refreshAll(activeProjectId);
+                    setNotice(`Agent run ${run.id} completed (${run.steps.length} step(s), stop: ${(run as any).stopping_reason}).`);
+                  })}
+                  onOpenDoc={(id, title) => setPdfModal({ id, title, page: 1 })}
+                  onUploadRevision={payload => void act(async () => {
+                    const out = await api<any>(`/api/v2/projects/${activeProjectId}/upload-revision`, jsonPost(payload));
+                    await refreshAll(activeProjectId);
+                    setNotice(
+                      out.is_draft
+                        ? `Saved isolated draft ${out.revision_id} (${out.lifecycle_state}); active revision unchanged.`
+                        : `Uploaded revision ${out.revision_id}${out.is_baseline ? ' (established as baseline)' : ''}.`,
+                    );
+                  })}
+                  onPromoteDraft={(revId, forceReconcile = false, extra = {}) => void act(async () => {
+                    await api(`/api/v2/projects/${activeProjectId}/revisions/${revId}/promote`, jsonPost({ confirmed: true, force_reconcile: forceReconcile, ...extra }));
+                    await refreshAll(activeProjectId);
+                    setNotice(forceReconcile ? `Reconciled and promoted draft ${revId} to active revision.` : `Promoted draft ${revId} to active revision.`);
+                  })}
+                  onDiscardDraft={revId => void act(async () => {
+                    await api(`/api/v2/projects/${activeProjectId}/revisions/${revId}`, { method: 'DELETE' });
+                    await refreshAll(activeProjectId);
+                    setNotice(`Archived draft ${revId}.`);
+                  })}
+                />
+              )}
+
+              {tab === 'dna' && (
+                <ApprovalDnaView
+                  conditions={conditions}
+                  findings={workspace.findings}
+                  staleDocs={staleDocs}
+                  busy={busy}
+                  onOpenDoc={(id, title, page = 1) => setPdfModal({ id, title, page })}
+                  onUpdateCondition={(cid, patch) => void act(async () => {
+                    await api(`/api/v2/projects/${activeProjectId}/conditions/${cid}`, jsonPost(patch, 'PATCH'));
+                    await refreshAll(activeProjectId);
+                    setNotice(`Updated condition ${cid}.`);
+                  })}
+                />
+              )}
+
+              {tab === 'impact' && <CommunityImpactView impact={impact} />}
+
+              {tab === 'alternatives' && (
+                <DesignAlternativesView
+                  workspace={workspace}
+                  scenario={scenario}
+                  busy={busy}
+                  onSimulate={(centerX, width) => void act(async () => {
+                    const res = await api<ScenarioResult>(
+                      `/api/v2/projects/${activeProjectId}/scenarios/simulate`,
+                      jsonPost({ requested_center_x_m: centerX, requested_width_m: width, max_candidates: 3 }),
+                    );
+                    setScenario(res);
+                    setNotice(`Generated ${res.alternatives.length} feasible candidate(s) (baseline unchanged).`);
+                  })}
+                  onNlSimulate={text => void act(async () => {
+                    const res = await api<ScenarioResult>(
+                      `/api/v2/projects/${activeProjectId}/scenarios/nl`,
+                      jsonPost({ request_text: text }),
+                    );
+                    setScenario(res);
+                    setNotice(`Evaluated NL request: ${res.feasible_count} feasible position(s) found.`);
+                  })}
+                  onApplyScenario={(sid, aid) => void act(async () => {
+                    const out = await api<any>(`/api/v2/projects/${activeProjectId}/scenarios/${sid}/apply`, jsonPost({ alternative_id: aid }));
+                    await refreshAll(activeProjectId);
+                    setNotice(`Applied alternative as new revision ${out.new_revision_id}.`);
+                  })}
+                />
+              )}
+
+              {tab === 'coordination' && (
+                <CoordinationCentreView
+                  workspace={workspace}
+                  busy={busy}
+                  onSubmitResponse={(fid, preset, disc, text) => void act(async () => {
+                    const res = await api<any>(
+                      `/api/v2/projects/${activeProjectId}/responses`,
+                      jsonPost({
+                        title: `Response (${preset})`,
+                        issuing_discipline: disc,
+                        response_text: text || `Simulated preset ${preset}`,
+                        target_finding_id: fid,
+                        scenario_preset: preset,
+                      }),
+                    );
+                    await refreshAll(activeProjectId);
+                    setNotice(`Response classified as ${res.classification} → ${res.recommended_state}.`);
+                  })}
+                  onConfirmFinding={(fid, status, note, confirmed, resolutionType = 'evidence_backed', overrideReason) => void act(async () => {
+                    await api(
+                      `/api/v2/projects/${activeProjectId}/findings/${fid}/confirm`,
+                      jsonPost({ status, resolution_type: resolutionType, engineer_note: note, confirmed, override_reason: overrideReason }, 'PATCH'),
+                    );
+                    await refreshAll(activeProjectId);
+                    setNotice(`Finding updated to ${status} (${resolutionType}).`);
+                  })}
+                  onOpenDoc={(id, title, page = 1) => setPdfModal({ id, title, page })}
+                />
+              )}
+
+              {tab === 'memory' && <ProjectMemoryView projectId={activeProjectId} memory={memory} regulatory={regulatory} />}
+
+              {tab === 'benchmark' && (
+                <BenchmarkView
+                  benchmark={benchmark}
+                  busy={busy}
+                  onRunBenchmark={() => void act(async () => {
+                    const res = await api<any>('/api/v2/benchmark/run', { method: 'POST' });
+                    setBenchmark(res);
+                    setNotice(`PlotBench ${res.run_id} finished: ${res.overall_passed}/${res.total_cases} passed.`);
+                  })}
+                />
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      {pdfModal && (
+        <PdfEvidenceModal
+          docId={pdfModal.id}
+          title={pdfModal.title}
+          page={pdfModal.page}
+          onClose={() => setPdfModal(null)}
+        />
+      )}
+
+      {newProjOpen && (
+        <div className="pl-modal-backdrop" onClick={e => { if (e.target === e.currentTarget) setNewProjOpen(false); }}>
+          <div className="pl-modal" style={{ maxWidth: 460 }} role="dialog" aria-modal="true" aria-label="Create custom project">
+            <button className="pl-modal-close" aria-label="Close modal" onClick={() => setNewProjOpen(false)}><X size={18} /></button>
+            <div className="pl-eyebrow">Isolated Custom Project</div>
+            <h2 style={{ fontSize: 18, marginBottom: 10 }}>Create New V2 Project</h2>
+            <p className="pl-muted" style={{ fontSize: 12.5, marginBottom: 12 }}>Creates an isolated custom project without modifying the Al Safa demonstration.</p>
+            <label className="pl-label">Project name</label>
+            <input className="pl-input" value={newProjName} onChange={e => setNewProjName(e.target.value)} placeholder="e.g. Marina West Plot 14" />
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 14 }}>
+              <button className="pl-btn" onClick={() => setNewProjOpen(false)}>Cancel</button>
+              <button
+                className="pl-btn primary"
+                disabled={busy || newProjName.trim().length < 2}
+                onClick={() => void act(async () => {
+                  const res = await api<{ id: string }>('/api/v2/projects/custom', jsonPost({ name: newProjName.trim() }));
+                  setNewProjOpen(false);
+                  setNewProjName('');
+                  setTab('overview');
+                  await refreshAll(res.id);
+                  setNotice(`Created isolated project ${res.id}.`);
+                })}
+              >
+                Create Project
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
-    {(modal || evidence) && <div className="modal-backdrop" onClick={e => { if (e.target === e.currentTarget && !busy) { setModal(null); setEvidence(null); } }}><section role="dialog" aria-modal="true" aria-label={evidence ? 'Document evidence' : modal === 'new' ? 'Create project' : modal === 'upload' ? 'Upload document' : 'Review finding'} className={`modal ${evidence ? 'pdf-modal' : ''}`}><button className="close-modal" aria-label="Close dialog" disabled={busy} onClick={() => { setModal(null); setEvidence(null); }}><X size={20}/></button>
-      {evidence && <><div className="eyebrow">SOURCE EVIDENCE / PAGE {evidence.page}</div><h2>{project?.documents.find(d => d.id === evidence.id)?.name}</h2><div className="evidence-toolbar"><button className="button small" disabled={evidence.page <= 1} onClick={() => setEvidence({ ...evidence, page: evidence.page - 1 })}>Previous page</button><span>Page {evidence.page} of {project?.documents.find(d => d.id === evidence.id)?.page_count || 1}</span><button className="button small" disabled={evidence.page >= (project?.documents.find(d => d.id === evidence.id)?.page_count || 1)} onClick={() => setEvidence({ ...evidence, page: evidence.page + 1 })}>Next page</button></div><div className="evidence-preview"><img alt={`Document evidence, page ${evidence.page}`} src={`/api/documents/${evidence.id}/pages/${evidence.page}`}/></div><a className="text-button" href={fileURL(evidence.id, evidence.page)} target="_blank" rel="noreferrer">Open PDF in a new tab<ArrowUpRight size={14}/></a></>}
-      {!evidence && modal === 'upload' && <form onSubmit={e => { e.preventDefault(); void act(async () => { if (!file || !project) return; if (file.size > 20 * 1024 * 1024) throw new Error('PDF must be 20 MB or smaller.'); const data = new FormData(); data.append('role', uploadRole); data.append('file', file); await api(`/projects/${project.id}/documents`, { method: 'POST', body: data }); await refresh(); setModal(null); setNotice('Document added. Run text review to check new evidence.'); }); }}><div className="eyebrow">ADD PROJECT EVIDENCE</div><h2>A clearer picture starts here.</h2><p>Select the document’s role so it is compared in the right context.</p><label>Document role<select value={uploadRole} onChange={e => setUploadRole(e.target.value)}>{Object.entries(roles).map(([value, label]) => <option disabled={(value === 'baseline' && !!baseline) || (value === 'revised' && !!revised)} key={value} value={value}>{label}</option>)}</select></label><label className="file-input"><Upload size={25}/><strong>{file?.name || 'Choose a PDF document'}</strong><span>Maximum 20 MB · 200 pages · Unencrypted</span><input required type="file" accept=".pdf,application/pdf" onChange={e => setFile(e.target.files?.[0] || null)}/></label><button className="button primary wide" disabled={busy || !file}>{busy ? 'Adding document…' : 'Add document'}<ArrowRight size={16}/></button></form>}
-      {!evidence && modal === 'new' && <form onSubmit={e => { e.preventDefault(); void act(async () => { const result = await api<{ id: string }>('/projects', json({ name })); await refresh(result.id); setModal(null); setTab('Review workspace'); setFilter('all'); }); }}><div className="eyebrow">A NEW REVIEW</div><h2>Create a project</h2><p>Start with an empty document pack. Each project compares one baseline and one revised plan.</p><label>Project name<input autoFocus required maxLength={100} value={name} onChange={e => setName(e.target.value)} placeholder="e.g. Jumeirah residential project"/></label><button className="button primary wide" disabled={busy || !name.trim()}>Create project<ArrowRight size={16}/></button></form>}
-      {!evidence && modal === 'decision' && selected && <form onSubmit={e => { e.preventDefault(); void act(async () => { await api(`/projects/${project!.id}/findings/${selected.id}`, json({ status: selected.status === 'open' ? 'resolved' : 'open', reply_id: reply || null, note, confirmed }, 'PATCH')); await refresh(); setModal(null); setNotice(selected.status === 'open' ? 'Finding resolved with your confirmation. Other items are unchanged.' : 'Finding reopened for review.'); }); }}><div className="eyebrow">ENGINEER REVIEW</div><h2>{selected.status === 'open' ? 'Confirm this item only.' : 'Reopen this finding'}</h2><p>{selected.title}</p><blockquote>“{selected.quote}”</blockquote><div className="decision-evidence"><a className="text-button" href={fileURL(selected.document_id, selected.page)} target="_blank" rel="noreferrer">Flagged source · p. {selected.page}<ArrowUpRight size={13}/></a><a className="text-button" href={fileURL(selected.baseline_id, selected.baseline_page)} target="_blank" rel="noreferrer">Baseline · p. {selected.baseline_page}<ArrowUpRight size={13}/></a><a className="text-button" href={fileURL(selected.revised_id, selected.revised_page)} target="_blank" rel="noreferrer">Revised · p. {selected.revised_page}<ArrowUpRight size={13}/></a></div>{selected.status === 'resolved' && <p className="previous-note">Previous decision: {selected.note}</p>}{selected.status === 'open' && <><label>Resolution evidence<select required value={reply} onChange={e => setReply(e.target.value)}><option value="">Select a reply document</option>{replies.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}</select></label>{reply && <a className="text-button" target="_blank" rel="noreferrer" href={fileURL(reply)}>Read selected reply<ArrowUpRight size={14}/></a>}{!replies.length && <p className="warning">Add a reply document before resolving. The demo provides a simulated roads reply.</p>}</>}<label>Review note<textarea required minLength={8} maxLength={2000} rows={3} value={note} onChange={e => setNote(e.target.value)} placeholder={selected.status === 'open' ? 'Explain how this reply addresses this specific finding…' : 'Explain why this item needs another review…'}/></label>{selected.status === 'open' && <label className="checkbox"><input type="checkbox" required checked={confirmed} onChange={e => setConfirmed(e.target.checked)}/><span>I reviewed the evidence and confirm this specific item is resolved. This is not an authority approval.</span></label>}<button className="button primary wide" disabled={busy || note.trim().length < 8 || (selected.status === 'open' && (!reply || !confirmed))}>{selected.status === 'open' ? <Check size={16}/> : <RotateCcw size={16}/>}{busy ? 'Saving…' : selected.status === 'open' ? 'Confirm resolution' : 'Reopen finding'}</button></form>}
-      {error && <p role="alert" className="modal-error">{error}</p>}
-    </section></div>}
-  </div>;
+  );
 }
 
-createRoot(document.getElementById('root')!).render(<React.StrictMode><App/></React.StrictMode>);
+createRoot(document.getElementById('root')!).render(
+  <React.StrictMode><App /></React.StrictMode>,
+);
