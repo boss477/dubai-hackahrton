@@ -168,6 +168,9 @@ export interface V2Workspace {
   ai_provider: {
     provider: string;
     model: string;
+    status?: string;
+    supported_providers?: string[];
+    authorized_providers?: string[];
     external_configured: boolean;
     inference_mode: string;
     privacy_note: string;
@@ -297,9 +300,88 @@ export interface AgentRun {
   status: string;
   stopping_reason?: string;
   inference_mode: string;
+  inference_provenance?: string;
+  requested_execution_mode?: string;
+  execution_mode?: string;
+  fallback_reason?: string | null;
+  rejected_actions?: Array<Record<string, any>>;
+  model_turns?: number;
+  model_selected_validated_tools?: number;
+  deterministic_tool_executions?: number;
+  plan_version?: number;
+  resumed_from_run_id?: string | null;
+  evidence_changed?: boolean;
   provider: string;
+  provider_status?: string;
+  historical_contradictions?: Array<Record<string, any>>;
+  investigation_trace?: {
+    investigation_id?: string;
+    requested_provider?: string;
+    actual_provider?: string;
+    model?: string | null;
+    requested_execution_mode?: string;
+    actual_execution_mode?: string;
+    actual_http_attempts?: number;
+    successful_generation_count?: number;
+    model_call_count?: number;
+    remaining_calls?: number | null;
+    token_usage?: Record<string, number | null> | null;
+    duration_ms?: number;
+    grounding_status?: string;
+    final_synthesis_accepted?: boolean;
+    stopping_reason?: string;
+    fallback_reason?: string | null;
+  };
   objective_outcomes?: Record<string, string>;
   execution_ledger?: Array<Record<string, any>>;
+  decision_timeline?: Array<{ event: string; rationale: string; source: string; tool?: string; timestamp?: string }>;
+  acquired_evidence?: Array<{ evidence_id: string; document_id?: string | null; document_title?: string; revision_id?: string; page_number?: number | null; excerpt?: string; applicability?: string }>;
+  final_assessment?: {
+    original_goal?: string;
+    outcome?: string;
+    authoritative_assessment?: {
+      conclusion_categories?: string[];
+      authoritative_summary?: string;
+      domain_conclusions?: Array<Record<string, any>>;
+      rendered_from_observations?: string[];
+    };
+    model_interpretation?: {
+      summary?: string;
+      rendered_items?: Array<{
+        interpretation_type?: string;
+        priority?: string;
+        domain?: string | null;
+        observation_ids?: string[];
+        evidence_ids?: string[];
+        rendered_description?: string;
+      }>;
+      prioritised_observations?: Array<any>;
+      recommended_actions?: string[];
+      rendering_source?: string;
+    } | null;
+    confirmed_contradictions?: Array<{
+      contradiction_id?: string;
+      verification_status?: string;
+      shared_subject?: string;
+      evidence_ids?: string[];
+      deterministic_explanation?: string;
+    }>;
+    proposed_discrepancies?: Array<{
+      status?: string;
+      evidence_ids?: string[];
+      shared_subject?: string;
+      reason?: string;
+    }>;
+    required_human_review?: string[];
+    observed_changes?: string[];
+    public_infrastructure_consequences?: string[];
+    accessibility_consequences?: string[];
+    missing_information?: string[];
+    recommended_actions?: string[];
+    supporting_citations?: Array<{ evidence_id: string; document_title?: string; revision_id?: string; page_number?: number | null }>;
+    grounding_status?: string;
+    synthesis_source?: string;
+  };
   steps: { step: number; tool: string; summary: string; timestamp: string; execution_status?: string; observation_status?: string }[];
   summary: string;
   findings_created: number;

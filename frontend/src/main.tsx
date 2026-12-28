@@ -259,11 +259,19 @@ function App() {
                     await refreshAll(activeProjectId);
                     setNotice(`Activated ${revId} and updated Approval DNA.`);
                   })}
-                  onRunAgent={goal => void act(async () => {
-                    const body = goal ? { goal } : {};
+                  onRunAgent={(goal, executionMode, provider) => void act(async () => {
+                    const body: Record<string, any> = {};
+                    if (goal) body.goal = goal;
+                    if (executionMode) body.execution_mode = executionMode;
+                    if (provider) body.provider = provider;
                     const run = await api<AgentRun>(`/api/v2/projects/${activeProjectId}/agent/investigate`, jsonPost(body));
                     await refreshAll(activeProjectId);
                     setNotice(`Agent run ${run.id} completed (${run.steps.length} step(s), stop: ${(run as any).stopping_reason}).`);
+                  })}
+                  onResumeAgent={runId => void act(async () => {
+                    const run = await api<AgentRun>(`/api/v2/projects/${activeProjectId}/agent/runs/${runId}/resume`, jsonPost({}));
+                    await refreshAll(activeProjectId);
+                    setNotice(`Resumed investigation ${run.id} from ${runId} (stop: ${(run as any).stopping_reason}).`);
                   })}
                   onOpenDoc={(id, title) => setPdfModal({ id, title, page: 1 })}
                   onUploadRevision={payload => void act(async () => {

@@ -661,13 +661,77 @@ def apply_scenario(project_id: str, scenario_id: str, body: ApplyScenarioBody):
 
 class InvestigateBody(BaseModel):
     goal: str = "Investigate design changes, reassess Approval DNA conditions, evaluate societal impacts, and prepare coordination tasks."
+    execution_mode: Literal["offline_deterministic", "model_assisted_multiturn", "legacy_single_plan"] | None = None
+    use_multiturn_loop: bool | None = None
+    provider: str | None = None
+    max_model_calls: int | None = None
+
+
+class ResumeInvestigationBody(BaseModel):
+    execution_mode: Literal["offline_deterministic", "model_assisted_multiturn", "legacy_single_plan"] | None = None
+    provider: str | None = None
+    max_model_calls: int | None = None
+
+
+def _validate_requested_provider(provider: str | None) -> str | None:
+    """Validate requested provider against implemented set (422) and server allowlist (403)."""
+    from .ai_provider import SUPPORTED_PROVIDERS, get_authorized_providers
+
+    if provider is None:
+        return None
+    prov_norm = provider.strip().lower()
+    if prov_norm not in SUPPORTED_PROVIDERS:
+        raise HTTPException(422, f"Unsupported provider '{provider}'. Must be one of {SUPPORTED_PROVIDERS}.")
+    authorized = get_authorized_providers()
+    if prov_norm not in authorized:
+        raise HTTPException(403, f"Provider '{prov_norm}' is not authorised by server policy. Allowed: {authorized}.")
+    return prov_norm
 
 
 @router.post("/projects/{project_id}/agent/investigate")
 def agent_investigate(project_id: str, body: InvestigateBody):
+    prov_norm = _validate_requested_provider(body.provider)
+
     with _db() as db:
         proj = _require_project(db, project_id)
-        return run_investigation(db, project_id, proj["active_revision_id"], body.goal)
+        return run_investigation(
+            db,
+            project_id,
+            proj["active_revision_id"],
+            body.goal,
+            use_multiturn_loop=bool(body.use_multiturn_loop),
+            execution_mode=body.execution_mode,
+            provider_override=prov_norm,
+            max_model_calls=body.max_model_calls,
+        )
+
+
+@router.get("/agent/tools")
+def list_agent_tools():
+    from .agent import TOOL_REGISTRY
+
+    return {"tools": TOOL_REGISTRY, "count": len(TOOL_REGISTRY)}
+
+
+@router.post("/projects/{project_id}/agent/runs/{run_id}/resume")
+def agent_resume_run(project_id: str, run_id: str, body: ResumeInvestigationBody | None = None):
+    from .agent import resume_investigation
+
+    prov_norm = _validate_requested_provider(body.provider if body else None)
+
+    with _db_write() as db:
+        _require_project(db, project_id)
+        try:
+            return resume_investigation(
+                db,
+                project_id,
+                run_id,
+                execution_mode=body.execution_mode if body else None,
+                provider_override=prov_norm,
+                max_model_calls=body.max_model_calls if body else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(404, str(exc))
 
 
 @router.get("/projects/{project_id}/agent/runs")

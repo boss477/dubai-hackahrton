@@ -223,7 +223,8 @@ class PlotBenchMutationTests(unittest.TestCase):
     def test_mutation_16_v8_disabled_provider_guard_bypass(self):
         from backend import ai_provider as ai_mod
 
-        with patch.object(ai_mod, "_authorize_outbound_inference", return_value=(True, "authorized", None)):
+        fake_info = {"provider": "gemini", "model": "gemini-2.5-flash", "status": "available", "disabled_reason": None, "external_configured": True}
+        with patch.object(ai_mod, "_authorize_outbound_inference", return_value=(True, "authorized", None)), patch.object(ai_mod, "get_provider_info", return_value=fake_info):
             res = pb_mod.run_plotbench(write_files=False)
         nf = self._newly_failed(res)
         self.assertIn("PB-V8-08", nf, f"Expected PB-V8-08 failure when disabled provider guard bypassed, got {nf}")

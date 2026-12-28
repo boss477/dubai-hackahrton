@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend.agent import TOOL_NAMES, run_investigation  # noqa: E402
+from backend.agent import MODEL_CALLABLE_TOOL_NAMES, run_investigation  # noqa: E402
 from backend.ai_provider import (  # noqa: E402
     _get_config,
     _redact_secrets,
@@ -32,6 +32,45 @@ from backend.migrations import migrate  # noqa: E402
 from backend.synthetic_project import PROJECT_ID, seed_al_safa_project  # noqa: E402
 
 
+def evaluate_agentic_execution_quality(inv: dict) -> list[str]:
+    """Predicate verifying genuine multi-step observation-driven agent orchestration (works for mocked or live runs)."""
+    failures: list[str] = []
+    if inv.get("execution_mode") not in ("live_model_assisted", "hybrid", "mocked_model_assisted", "mocked_hybrid"):
+        failures.append(f"multiturn_not_model_assisted:{inv.get('execution_mode')}:{inv.get('fallback_reason')}")
+    val_tools = int(inv.get("model_selected_validated_tools") or 0)
+    plan_revs = int(inv.get("meaningful_plan_revisions") or 0)
+    if val_tools < 2 and not (val_tools >= 1 and plan_revs >= 1):
+        failures.append(f"multiturn_insufficient_model_tools:{val_tools}")
+    if int(inv.get("model_turns") or 0) < 2:
+        failures.append(f"multiturn_insufficient_turns:{inv.get('model_turns')}")
+    if int(inv.get("model_decisions_after_observation") or 0) < 1:
+        failures.append("multiturn_no_observation_informed_decision")
+    if len(inv.get("steps") or []) < 1:
+        failures.append("multiturn_no_validated_steps")
+    if (inv.get("final_assessment") or {}).get("grounding_status") != "verified_model_grounded":
+        failures.append(f"multiturn_synthesis_not_model_grounded:{(inv.get('final_assessment') or {}).get('grounding_status')}")
+    if inv.get("stopping_reason") != "goal_satisfied":
+        failures.append(f"investigation_failed:{inv.get('stopping_reason')}")
+    return failures
+
+
+def evaluate_live_inference_provenance(inv: dict) -> list[str]:
+    """Strict predicate verifying genuine external HTTP inference (ALWAYS rejects mocked adapters)."""
+    failures: list[str] = []
+    if inv.get("inference_provenance") != "validated_live_inference":
+        failures.append(f"not_validated_live_inference:{inv.get('inference_provenance')}")
+    if inv.get("execution_mode") not in ("live_model_assisted", "hybrid"):
+        failures.append(f"execution_mode_not_live:{inv.get('execution_mode')}")
+    if inv.get("inference_mode") != "live_llm":
+        failures.append(f"inference_mode_not_live:{inv.get('inference_mode')}")
+    return failures
+
+
+def evaluate_multiturn_smoke_result(inv: dict) -> list[str]:
+    """Combined live smoke predicate: requires BOTH multi-step agent quality AND genuine external HTTP provenance."""
+    return evaluate_agentic_execution_quality(inv) + evaluate_live_inference_provenance(inv)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Opt-in live Gemini smoke verification using synthetic data only."
@@ -40,6 +79,11 @@ def main(argv: list[str] | None = None) -> int:
         "--authorize-live",
         action="store_true",
         help="Explicitly authorize sending synthetic smoke prompts to the configured Gemini provider.",
+    )
+    parser.add_argument(
+        "--multiturn",
+        action="store_true",
+        help="Use the M13A multi-turn observation-driven decision loop in step 4.",
     )
     args = parser.parse_args(argv)
 
@@ -110,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     # 3. Model-assisted compound investigation planning
     print("\n3. Testing model-assisted compound goal planning...")
     t2 = time.perf_counter()
-    plan = plan_investigation_with_llm("Check water utility conflicts and wheelchair access.", TOOL_NAMES)
+    plan = plan_investigation_with_llm("Check water utility conflicts and wheelchair access.", MODEL_CALLABLE_TOOL_NAMES)
     _safe_print({
         "elapsed_ms": round((time.perf_counter() - t2) * 1000, 1),
         "ok": plan.get("ok"),
@@ -132,7 +176,13 @@ def main(argv: list[str] | None = None) -> int:
         try:
             migrate(conn)
             seed_al_safa_project(conn, data_dir, active_revision="REV-07")
-            inv = run_investigation(conn, PROJECT_ID, "REV-07", "Check water utility conflicts and wheelchair access.")
+            inv = run_investigation(
+                conn,
+                PROJECT_ID,
+                "REV-07",
+                "Check water utility conflicts and wheelchair access.",
+                use_multiturn_loop=bool(args.multiturn),
+            )
         finally:
             conn.close()
     _safe_print({
@@ -140,10 +190,17 @@ def main(argv: list[str] | None = None) -> int:
         "status": inv.get("status"),
         "stopping_reason": inv.get("stopping_reason"),
         "inference_mode": inv.get("inference_mode"),
+        "execution_mode": inv.get("execution_mode"),
         "model_plan_used": inv.get("model_plan_used"),
+        "model_turns": inv.get("model_turns"),
+        "plan_version": inv.get("plan_version"),
+        "token_usage": inv.get("token_usage"),
+        "grounding_status": (inv.get("final_assessment") or {}).get("grounding_status"),
         "objective_outcomes": inv.get("objective_outcomes"),
     })
-    if not inv.get("model_plan_used") or inv.get("stopping_reason") != "goal_satisfied":
+    if args.multiturn:
+        failures.extend(evaluate_multiturn_smoke_result(inv))
+    elif not inv.get("model_plan_used") or inv.get("stopping_reason") != "goal_satisfied":
         failures.append(f"investigation_failed:{inv.get('stopping_reason')}:model_plan_used={inv.get('model_plan_used')}")
 
     if failures:

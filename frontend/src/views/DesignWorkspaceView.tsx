@@ -10,7 +10,8 @@ interface Props {
   agentRuns: AgentRun[];
   busy: boolean;
   onActivateRevision: (revId: string) => void;
-  onRunAgent: (goal?: string) => void;
+  onRunAgent: (goal?: string, executionMode?: string, provider?: string) => void;
+  onResumeAgent?: (runId: string) => void;
   onOpenDoc: (docId: string, title?: string) => void;
   onUploadRevision: (payload: { revision_code: string; stated_description: string; save_as_draft?: boolean; site_geometry: Record<string, any> }) => void;
   onPromoteDraft?: (
@@ -29,7 +30,7 @@ interface Props {
 }
 
 export function DesignWorkspaceView({
-  workspace, changes, agentRuns, busy, onActivateRevision, onRunAgent, onOpenDoc, onUploadRevision, onPromoteDraft, onDiscardDraft,
+  workspace, changes, agentRuns, busy, onActivateRevision, onRunAgent, onResumeAgent, onOpenDoc, onUploadRevision, onPromoteDraft, onDiscardDraft,
 }: Props) {
   const [viewMode, setViewMode] = useState<'canvas' | 'overlay' | 'sidebyside'>('canvas');
   const [changeFilter, setChangeFilter] = useState<'all' | 'undeclared' | 'declared'>('all');
@@ -62,6 +63,11 @@ export function DesignWorkspaceView({
     }
   }
   const [agentGoal, setAgentGoal] = useState<string>('');
+  const [execMode, setExecMode] = useState<string>('offline_deterministic');
+  const authorizedProviders = workspace.ai_provider?.authorized_providers?.length
+    ? workspace.ai_provider.authorized_providers
+    : ['deterministic_fallback'];
+  const [providerChoice, setProviderChoice] = useState<string>(authorizedProviders[0] || 'deterministic_fallback');
 
   const loadTemplate = async (kind: 'baseline' | 'revision') => {
     try {
@@ -328,7 +334,28 @@ export function DesignWorkspaceView({
             onChange={e => setAgentGoal(e.target.value)}
             placeholder="Custom goal (optional)..."
           />
-          <button className="pl-btn primary" disabled={busy} onClick={() => onRunAgent(agentGoal.trim() || undefined)}>
+          <select
+            className="pl-select"
+            style={{ width: 175, padding: '5px 6px' }}
+            aria-label="Agent execution mode"
+            value={execMode}
+            onChange={e => setExecMode(e.target.value)}
+          >
+            <option value="offline_deterministic">Offline deterministic</option>
+            <option value="model_assisted_multiturn">Model-assisted multi-turn</option>
+          </select>
+          <select
+            className="pl-select"
+            style={{ width: 155, padding: '5px 6px' }}
+            aria-label="AI provider"
+            value={authorizedProviders.includes(providerChoice) ? providerChoice : authorizedProviders[0]}
+            onChange={e => setProviderChoice(e.target.value)}
+          >
+            {authorizedProviders.map(p => (
+              <option key={p} value={p}>{p}</option>
+            ))}
+          </select>
+          <button className="pl-btn primary" disabled={busy} onClick={() => onRunAgent(agentGoal.trim() || undefined, execMode, providerChoice || undefined)}>
             {busy ? <LoaderCircle size={14} className="pl-spin" /> : <Bot size={14} />}
             Investigate with Agent
           </button>
@@ -455,18 +482,145 @@ export function DesignWorkspaceView({
                       {latestRun.stopping_reason}
                     </span>
                   )}
-                  <span className="pl-badge neutral">{latestRun.inference_mode}</span>
+                  <span className="pl-badge neutral">
+                    {latestRun.execution_mode === 'live_model_assisted'
+                      ? 'Live model-assisted'
+                      : latestRun.execution_mode === 'mocked_model_assisted'
+                        ? 'Mocked model-assisted'
+                        : latestRun.execution_mode === 'mocked_hybrid'
+                          ? 'Mocked hybrid'
+                          : latestRun.execution_mode === 'hybrid'
+                            ? 'Hybrid execution'
+                            : latestRun.execution_mode === 'deterministic_recovery'
+                              ? 'Deterministic recovery'
+                              : latestRun.execution_mode === 'fallback_used'
+                                ? 'Fallback used'
+                                : 'Offline deterministic'}
+                  </span>
+                  {latestRun.inference_provenance && latestRun.inference_provenance !== 'none' && (
+                    <span className="pl-badge neutral">{latestRun.inference_provenance}</span>
+                  )}
                 </div>
               )}
+            </div>
+            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 8 }}>
+              {[
+                'Check water utility conflicts and wheelchair access',
+                'Identify missing evidence',
+                'Compare revisions',
+              ].map((preset) => (
+                <button key={preset} className="pl-btn sm" style={{ fontSize: 10.5 }} onClick={() => setAgentGoal(preset)}>
+                  {preset}
+                </button>
+              ))}
             </div>
             {latestRun ? (
               <div>
                 <p style={{ fontSize: 12, marginBottom: 6 }}><strong>{latestRun.summary}</strong></p>
+                {latestRun.investigation_trace && (
+                  <div className="pl-muted" style={{ fontSize: 10.5, marginBottom: 6 }}>
+                    Requested: <span className="pl-mono">{latestRun.investigation_trace.requested_provider || latestRun.provider}</span>
+                    {' · '}Actual: <span className="pl-mono">{latestRun.investigation_trace.actual_provider || latestRun.provider}</span>
+                    {latestRun.investigation_trace.model ? ` (${latestRun.investigation_trace.model})` : ''}
+                    {' · '}HTTP: <span className="pl-mono">{latestRun.investigation_trace.actual_http_attempts ?? 0}</span>
+                    {' · '}OK: <span className="pl-mono">{latestRun.investigation_trace.successful_generation_count ?? 0}</span>
+                    {latestRun.investigation_trace.token_usage && typeof latestRun.investigation_trace.token_usage.total_tokens === 'number'
+                      ? ` · Tokens: ${latestRun.investigation_trace.token_usage.input_tokens ?? '–'}/${latestRun.investigation_trace.token_usage.output_tokens ?? '–'} (${latestRun.investigation_trace.token_usage.total_tokens})`
+                      : ''}
+                    {latestRun.inference_provenance ? ` · Proof: ${latestRun.inference_provenance}` : ''}
+                    {typeof latestRun.investigation_trace.remaining_calls === 'number' ? ` · Rem: ${latestRun.investigation_trace.remaining_calls}` : ''}
+                    {typeof latestRun.investigation_trace.duration_ms === 'number' ? ` · ${latestRun.investigation_trace.duration_ms.toFixed(0)} ms` : ''}
+                  </div>
+                )}
+                {latestRun.requested_execution_mode && latestRun.requested_execution_mode !== latestRun.execution_mode && (
+                  <div className="pl-muted" style={{ fontSize: 11, marginBottom: 6 }}>
+                    Requested: <span className="pl-mono">{latestRun.requested_execution_mode}</span> · Actual: <span className="pl-mono">{latestRun.execution_mode}</span>
+                    {latestRun.fallback_reason ? ` (${latestRun.fallback_reason})` : ''}
+                  </div>
+                )}
+                {onResumeAgent && (latestRun.stopping_reason === 'insufficient_evidence' || latestRun.status === 'awaiting_evidence' || latestRun.status === 'partially_completed') && (
+                  <button className="pl-btn sm primary" style={{ marginBottom: 8 }} disabled={busy} onClick={() => onResumeAgent(latestRun.id)}>
+                    Resume investigation with new evidence
+                  </button>
+                )}
                 {(latestRun as any).investigation_state?.objective_outcomes && (
                   <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 8 }}>
                     {Object.entries((latestRun as any).investigation_state.objective_outcomes as Record<string, string>).map(([k, v]) => (
                       <span key={k} className={`pl-badge ${v === 'satisfied' ? 'ok' : v.startsWith('blocked') ? 'err' : 'warn'}`}>{k}: {v}</span>
                     ))}
+                  </div>
+                )}
+                {latestRun.final_assessment && (
+                  <div style={{ marginBottom: 8, padding: 8, background: 'var(--surface-alt)', borderRadius: 6, border: '1px solid var(--border)', fontSize: 11.5 }}>
+                    <div style={{ fontWeight: 700, marginBottom: 3 }}>
+                      Authoritative Assessment ({latestRun.final_assessment.grounding_status || 'verified_observation_backed'})
+                    </div>
+                    {latestRun.final_assessment.authoritative_assessment?.conclusion_categories && (
+                      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: 4 }}>
+                        {latestRun.final_assessment.authoritative_assessment.conclusion_categories.map((cat) => (
+                          <span key={cat} className={`pl-badge ${cat === 'observed_geometric_conflict' ? 'err' : cat === 'insufficient_evidence' || cat === 'unverified_condition' ? 'warn' : 'neutral'}`} style={{ fontSize: 10 }}>
+                            {cat}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {latestRun.final_assessment.outcome && (
+                      <div style={{ marginBottom: 4 }}>{latestRun.final_assessment.outcome}</div>
+                    )}
+                    {latestRun.final_assessment.model_interpretation?.summary && (
+                      <div className="pl-muted" style={{ marginBottom: 4, borderTop: '1px solid var(--border)', paddingTop: 4 }}>
+                        <strong>Model-selected investigation priorities (server-rendered):</strong> {latestRun.final_assessment.model_interpretation.summary}
+                      </div>
+                    )}
+                    {(latestRun.final_assessment.confirmed_contradictions || []).length > 0 && (
+                      <div style={{ marginBottom: 4, borderTop: '1px solid var(--border)', paddingTop: 4 }}>
+                        <strong style={{ color: 'var(--red)' }}>Confirmed evidence contradictions:</strong>
+                        {(latestRun.final_assessment.confirmed_contradictions || []).map((c, idx) => (
+                          <div key={c.contradiction_id || idx} className="pl-muted">• {c.deterministic_explanation}</div>
+                        ))}
+                      </div>
+                    )}
+                    {(latestRun.final_assessment.proposed_discrepancies || []).length > 0 && (
+                      <div style={{ marginBottom: 4, borderTop: '1px solid var(--border)', paddingTop: 4 }}>
+                        <strong>Proposed discrepancies (requires review):</strong>
+                        {(latestRun.final_assessment.proposed_discrepancies || []).map((d, idx) => (
+                          <div key={idx} className="pl-muted">• {(d.evidence_ids || []).join(', ')}: {d.reason}</div>
+                        ))}
+                      </div>
+                    )}
+                    {(latestRun.final_assessment.missing_information || []).length > 0 && (
+                      <div style={{ marginBottom: 4, borderTop: '1px solid var(--border)', paddingTop: 4 }}>
+                        <strong>Missing evidence:</strong>
+                        {(latestRun.final_assessment.missing_information || []).slice(0, 3).map((m, idx) => (
+                          <div key={idx} className="pl-muted">• {m}</div>
+                        ))}
+                      </div>
+                    )}
+                    {(latestRun.final_assessment.required_human_review || []).length > 0 && (
+                      <div style={{ marginBottom: 4, borderTop: '1px solid var(--border)', paddingTop: 4 }}>
+                        <strong>Professional review required:</strong>
+                        {(latestRun.final_assessment.required_human_review || []).slice(0, 2).map((r, idx) => (
+                          <div key={idx} className="pl-muted">• {r}</div>
+                        ))}
+                      </div>
+                    )}
+                    {(latestRun.final_assessment.recommended_actions || []).slice(0, 2).map((act, idx) => (
+                      <div key={idx} className="pl-muted">• {act}</div>
+                    ))}
+                    {(latestRun.final_assessment.supporting_citations || []).length > 0 && (
+                      <div style={{ marginTop: 4, display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                        {(latestRun.final_assessment.supporting_citations || []).slice(0, 4).map((cit) => (
+                          <button
+                            key={cit.evidence_id}
+                            className="pl-btn sm"
+                            style={{ fontSize: 10, padding: '2px 5px' }}
+                            onClick={() => cit.evidence_id.startsWith('DOC-') ? onOpenDoc(cit.evidence_id, cit.document_title) : undefined}
+                          >
+                            {cit.evidence_id}{cit.revision_id ? ` (${cit.revision_id})` : ''}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
                 {latestRun.steps.slice(0, 8).map(st => (

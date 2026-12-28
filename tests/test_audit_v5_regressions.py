@@ -325,7 +325,9 @@ class AuditV5RegressionTests(unittest.TestCase):
                 with patch("backend.ai_provider._invoke_llm", return_value=bad_tool_mock):
                     run_bad = run_investigation(db, PROJECT_ID, "REV-07", "Check utility")
         self.assertTrue(run_ok.get("model_plan_used"), f"Expected model_plan_used=True, got {run_ok.get('inference_mode')}")
-        self.assertEqual(run_ok.get("inference_mode"), "live_llm")
+        # Mocked _invoke_llm patch must report mocked provenance, never live_llm.
+        self.assertEqual(run_ok.get("inference_mode"), "mocked_llm")
+        self.assertEqual(run_ok.get("inference_provenance"), "mocked_adapter")
         self.assertFalse(run_bad.get("model_plan_used", False))
         self.assertEqual(run_bad.get("inference_mode"), "deterministic_fallback")
 

@@ -105,6 +105,7 @@ class AuditV8RegressionTests(unittest.TestCase):
     def setUp(self) -> None:
         self._env_backup = dict(os.environ)
         os.environ["PLOTLINE_IGNORE_DOTENV"] = "1"
+        ai_mod.reset_provider_quota_state()
         self.tmp = tempfile.TemporaryDirectory()
         self.app = app_module.create_app(data_dir=Path(self.tmp.name))
         self.ctx = TestClient(self.app)

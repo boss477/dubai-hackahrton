@@ -199,7 +199,7 @@ def main() -> int:
                             return id.startsWith('PB-') && id !== prevId;
                         }""",
                         arg=pre_run_id,
-                        timeout=60000,
+                        timeout=150000,
                     )
                     kpi_text = page.locator(".pl-kpi-val").first.text_content().strip()
                     new_run_id = page.locator(".pl-card-head .pl-mono.pl-badge.neutral").first.text_content().strip()
