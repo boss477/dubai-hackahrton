@@ -806,12 +806,43 @@ def _redact_secrets(text: str, api_key: str = "") -> str:
     return out
 
 
-SUPPORTED_PROVIDERS = ("deterministic_fallback", "groq", "gemini", "nvidia", "ollama", "openai_compatible")
+SUPPORTED_PROVIDERS = ("deterministic_fallback", "deepseek", "groq", "gemini", "nvidia", "ollama", "openai_compatible")
 _APPROVED_PROVIDER_HOSTS: dict[str, set[str]] = {
+    "deepseek": {"api.deepseek.com"},
     "groq": {"api.groq.com"},
     "nvidia": {"integrate.api.nvidia.com"},
     "gemini": {"generativelanguage.googleapis.com"},
 }
+
+# Process-local, in-memory-only runtime keys (never written to disk or committed).
+_RUNTIME_PROVIDER_KEYS: dict[str, str] = {}
+_RUNTIME_PROVIDER_MODELS: dict[str, str] = {}
+
+
+def set_runtime_provider_key(provider: str, api_key: str, model: str | None = None) -> dict[str, Any]:
+    prov = (provider or "").strip().lower()
+    if prov not in ("deepseek", "groq", "gemini", "nvidia", "openai_compatible"):
+        raise ValueError(f"Unsupported runtime key provider: {prov}")
+    cleaned = (api_key or "").strip()
+    if not cleaned:
+        _RUNTIME_PROVIDER_KEYS.pop(prov, None)
+        _RUNTIME_PROVIDER_MODELS.pop(prov, None)
+        return {"provider": prov, "configured": False, "model": _resolve_provider_model(prov)}
+    _RUNTIME_PROVIDER_KEYS[prov] = cleaned
+    if model and model.strip():
+        _RUNTIME_PROVIDER_MODELS[prov] = model.strip()
+    return {"provider": prov, "configured": True, "model": _resolve_provider_model(prov)}
+
+
+def clear_runtime_provider_key(provider: str | None = None) -> dict[str, Any]:
+    if provider:
+        prov = provider.strip().lower()
+        _RUNTIME_PROVIDER_KEYS.pop(prov, None)
+        _RUNTIME_PROVIDER_MODELS.pop(prov, None)
+    else:
+        _RUNTIME_PROVIDER_KEYS.clear()
+        _RUNTIME_PROVIDER_MODELS.clear()
+    return {"cleared": provider or "all"}
 
 
 def get_authorized_providers() -> list[str]:
@@ -825,6 +856,7 @@ def get_authorized_providers() -> list[str]:
     if not raw:
         return list(SUPPORTED_PROVIDERS)
     allowed = {p.strip().lower() for p in raw.split(",") if p.strip()}
+    allowed.update(_RUNTIME_PROVIDER_KEYS.keys())
     return [p for p in SUPPORTED_PROVIDERS if p == "deterministic_fallback" or p in allowed]
 
 
@@ -858,6 +890,7 @@ def _classify_post_dispatch_provenance(provider: str, response: httpx.Response, 
 
 
 DEFAULT_PROVIDER_MODELS: dict[str, str | None] = {
+    "deepseek": "deepseek-chat",
     "groq": "openai/gpt-oss-120b",
     "nvidia": "nvidia/nemotron-3-ultra-550b-a55b",
     "gemini": "gemini-2.5-flash",
@@ -866,6 +899,7 @@ DEFAULT_PROVIDER_MODELS: dict[str, str | None] = {
     "deterministic_fallback": None,
 }
 DEFAULT_PROVIDER_BASE_URLS: dict[str, str] = {
+    "deepseek": "https://api.deepseek.com/v1",
     "groq": "https://api.groq.com/openai/v1",
     "nvidia": "https://integrate.api.nvidia.com/v1",
     "gemini": "https://generativelanguage.googleapis.com",
@@ -1376,6 +1410,10 @@ def get_active_budget() -> InvestigationBudget | None:
 
 def _resolve_provider_key(provider: str) -> str:
     """Strict per-provider credential isolation. NEVER reads GROK_BUILD_API_KEY."""
+    if provider in _RUNTIME_PROVIDER_KEYS:
+        return _RUNTIME_PROVIDER_KEYS[provider]
+    if provider == "deepseek":
+        return os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if provider == "nvidia":
         return os.environ.get("NVIDIA_API_KEY", "").strip()
     if provider == "groq":
@@ -1388,6 +1426,10 @@ def _resolve_provider_key(provider: str) -> str:
 
 
 def _resolve_provider_model(provider: str) -> str | None:
+    if provider in _RUNTIME_PROVIDER_MODELS:
+        return _RUNTIME_PROVIDER_MODELS[provider]
+    if provider == "deepseek":
+        return os.environ.get("PLOTLINE_DEEPSEEK_MODEL", "").strip() or os.environ.get("PLOTLINE_MODEL", "").strip() or DEFAULT_PROVIDER_MODELS["deepseek"]
     if provider == "nvidia":
         return os.environ.get("PLOTLINE_NVIDIA_MODEL", "").strip() or DEFAULT_PROVIDER_MODELS["nvidia"]
     if provider == "groq":
@@ -1405,7 +1447,7 @@ def _get_config(provider_override: str | None = None) -> dict[str, Any]:
     model = _resolve_provider_model(provider)
     api_key = _resolve_provider_key(provider)
     base_url = DEFAULT_PROVIDER_BASE_URLS["nvidia"] if provider == "nvidia" else os.environ.get("PLOTLINE_BASE_URL", "").strip()
-    timeout_s = float(os.environ.get("PLOTLINE_AI_TIMEOUT_S", "20") or "20")
+    timeout_s = float(os.environ.get("PLOTLINE_AI_TIMEOUT_S", "45") or "45")
     # Default to DISABLED unless explicitly enabled via PLOTLINE_ENABLE_MODEL_ASSIST=1/true/yes
     env_enabled = os.environ.get("PLOTLINE_ENABLE_MODEL_ASSIST", "0").strip().lower() in ("1", "true", "yes")
     allow_fb = os.environ.get("PLOTLINE_ALLOW_PROVIDER_FALLBACK", "0").strip().lower() in ("1", "true", "yes")
@@ -1441,9 +1483,9 @@ def _authorize_outbound_inference(cfg: dict[str, Any]) -> tuple[bool, str, str |
     if cfg["offline_only"]:
         return False, "disabled", cfg["disabled_reason"] or "offline_policy_enforced"
     provider = cfg["provider"]
-    if provider == "deterministic_fallback" or provider not in ("groq", "gemini", "nvidia", "ollama", "openai_compatible"):
+    if provider == "deterministic_fallback" or provider not in ("deepseek", "groq", "gemini", "nvidia", "ollama", "openai_compatible"):
         return False, "not_configured", "External provider not configured."
-    if provider in ("groq", "gemini", "nvidia", "openai_compatible") and not cfg["has_key"]:
+    if provider in ("deepseek", "groq", "gemini", "nvidia", "openai_compatible") and not cfg["has_key"]:
         return False, "not_configured", f"Missing API credentials for provider '{provider}'."
     if provider == "nvidia" and not (_LIVE_INFERENCE_AUTHORIZED.get() or _SIMULATED_HTTP_TRANSPORT.get() is not None):
         return False, "disabled", "NVIDIA requires an explicitly authorised live inference scope."
@@ -1477,9 +1519,10 @@ def nvidia_synthetic_demo_enabled() -> bool:
 def get_provider_info(provider_override: str | None = None) -> dict[str, Any]:
     cfg = _get_config(provider_override=provider_override)
     creds_bool = {
-        "groq": bool(os.environ.get("GROQ_API_KEY", "").strip()),
-        "nvidia": bool(os.environ.get("NVIDIA_API_KEY", "").strip()),
-        "gemini": bool(os.environ.get("GEMINI_API_KEY", "").strip() or os.environ.get("PLOTLINE_API_KEY", "").strip()),
+        "deepseek": bool(_resolve_provider_key("deepseek")),
+        "groq": bool(_resolve_provider_key("groq")),
+        "nvidia": bool(_resolve_provider_key("nvidia")),
+        "gemini": bool(_resolve_provider_key("gemini")),
     }
     if is_mock_llm_active() and not cfg["offline_only"]:
         return {
@@ -1503,8 +1546,8 @@ def get_provider_info(provider_override: str | None = None) -> dict[str, Any]:
             "privacy_note": "Scoped in-memory mock adapter active; zero outbound external HTTP requests.",
         }
     provider = cfg["provider"]
-    is_supported = provider in ("groq", "gemini", "nvidia", "ollama", "openai_compatible")
-    missing_creds = bool(provider in ("groq", "gemini", "nvidia", "openai_compatible") and not cfg["has_key"])
+    is_supported = provider in ("deepseek", "groq", "gemini", "nvidia", "ollama", "openai_compatible")
+    missing_creds = bool(provider in ("deepseek", "groq", "gemini", "nvidia", "openai_compatible") and not cfg["has_key"])
     provider_configured = bool(is_supported and not missing_creds)
 
     if not provider_configured:
@@ -1618,7 +1661,7 @@ def check_provider_health(allow_active_check: bool = True, provider_override: st
                 if budget is not None:
                     budget.reconcile_call(bud_tok, "health", 0, 0, requested_provider=cfg["provider"], actual_provider="gemini", model=cfg["model"], transport_type="http", http_attempted=True, inference_status="available", latency_ms=round((time.perf_counter() - t0) * 1000.0, 2))
                 return {"provider": "gemini", "model": cfg["model"], "status": "available", "detail": "Gemini endpoint reachable.", "inference_attempted": True}
-            if cfg["provider"] in ("groq", "nvidia", "openai_compatible"):
+            if cfg["provider"] in ("deepseek", "groq", "nvidia", "openai_compatible"):
                 base = (cfg["base_url"] or DEFAULT_PROVIDER_BASE_URLS[cfg["provider"]]).rstrip("/")
                 r = client.get(f"{base}/models", headers={"Authorization": f"Bearer {cfg['_api_key']}"})
                 r.raise_for_status()
@@ -1822,7 +1865,7 @@ def _invoke_single_provider(
                         return {"ok": False, "provider": "gemini", "requested_provider": requested_provider, "actual_provider": "gemini", "model": cfg["model"], "request_id": last_req_id, "provider_status": "empty_completion", "disabled_reason": None, "inference_attempted": True, "inference_succeeded": False, "inference_provenance": eff_prov_tag, "transport_type": eff_transport_type, "_transport_proof": _GENUINE_HTTP_PROOF, "text": None, "token_usage": usage, "input_tokens": in_t, "output_tokens": out_t, "total_tokens": tot_t, "finish_reason": last_finish, "retry_count": retries_used, "rate_limit_information": last_rl, "fallback_reason": "empty_completion", "error_category": "empty_completion", "structured_output_valid": False, "latency_ms": dt_ms, "error_reason": "empty_completion"}
                     return {"ok": True, "provider": "gemini", "requested_provider": requested_provider, "actual_provider": "gemini", "model": cfg["model"], "request_id": last_req_id, "provider_status": "inference_succeeded", "disabled_reason": None, "inference_attempted": True, "inference_succeeded": True, "inference_provenance": eff_prov_tag, "transport_type": eff_transport_type, "_transport_proof": _GENUINE_HTTP_PROOF, "text": text, "token_usage": usage, "input_tokens": in_t, "output_tokens": out_t, "total_tokens": tot_t, "finish_reason": last_finish, "retry_count": retries_used, "rate_limit_information": last_rl, "fallback_reason": None, "error_category": None, "structured_output_valid": True, "latency_ms": dt_ms, "error_reason": None}
 
-                if provider in ("groq", "nvidia", "openai_compatible"):
+                if provider in ("deepseek", "groq", "nvidia", "openai_compatible"):
                     base = (cfg["base_url"] or DEFAULT_PROVIDER_BASE_URLS[provider]).rstrip("/")
                     url = f"{base}/chat/completions"
                     payload = {"model": cfg["model"], "temperature": 0, "max_tokens": eff_max_tokens, "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]}
@@ -1833,9 +1876,10 @@ def _invoke_single_provider(
                             payload.update(temperature=0.2, top_p=0.7, chat_template_kwargs={"enable_thinking": False})
                         payload["stream"] = False
                     elif json_mode:
-                        if provider=="groq" and cfg["model"].startswith("openai/gpt-oss"):
-                            payload["reasoning_effort"]="low"
-                        payload["response_format"] = {"type": "json_object"}
+                        if provider == "groq" and cfg["model"].startswith("openai/gpt-oss"):
+                            payload["reasoning_effort"] = "low"
+                        if not (provider == "deepseek" and "reasoner" in (cfg["model"] or "").lower()):
+                            payload["response_format"] = {"type": "json_object"}
                     r = client.post(url, headers={"Authorization": f"Bearer {cfg['_api_key']}"}, json=payload)
                     last_rl = _extract_rate_limit_headers(getattr(r, "headers", None))
                     last_req_id = (last_rl or {}).get("request_id")
