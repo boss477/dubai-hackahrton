@@ -1,0 +1,23 @@
+import { Printer } from 'lucide-react';
+import type { V2Workspace, ChangesResponse, CommunityImpactResponse, AgentRun, ScenarioResult } from '../types';
+import { SiteCanvas } from '../components/SiteCanvas';
+
+export function ReviewReport({ workspace, changes, impact, agentRuns, scenario, registers }: { registers?: React.ReactNode; workspace: V2Workspace; changes: ChangesResponse | null; impact: CommunityImpactResponse | null; agentRuns: AgentRun[]; scenario: ScenarioResult | null }) {
+  const active = workspace.active_revision;
+  const base = workspace.revisions.find(r => r.id === changes?.from_revision_id) || workspace.revisions.find(r => r.is_baseline);
+  const run = agentRuns.find(r => r.revision_id === active?.id && !r.synthetic_isolated_demo);
+  return <article className="review-report">
+    <div className="report-toolbar"><button className="pl-btn primary" onClick={() => window.print()}><Printer size={16}/> Print / Save PDF</button></div>
+    <header><p className="library-kicker">Plotline / Engineering review</p><h1>{workspace.project.name}</h1><p>{workspace.project.id} · {base?.revision_code || 'No baseline'} → {active?.revision_code || 'No active revision'}</p><p>{workspace.project.is_demo ? 'FICTIONAL DEMONSTRATION DOCUMENT - NOT AN OFFICIAL APPROVAL.' : 'Preliminary engineering review requiring professional confirmation.'}</p><p>Prepared {new Date().toLocaleDateString()}</p></header>
+    {registers}
+    <section><h2>Revision comparison</h2><p>{changes?.stated_revision_note || 'No revision comparison available'}</p>{active && <SiteCanvas siteGeometry={active.site_geometry} baselineGeometry={base?.site_geometry}/>}</section>
+    <section className="source-drawings"><h2>Source drawings</h2>{workspace.documents.filter(d=>d.role!=="supporting"&&(d.revision_id===base?.id||d.revision_id===active?.id)).map(d=><figure key={d.id}><figcaption>{d.revision_id} · {d.title} · page {d.selected_page||1}</figcaption><img style={{maxWidth:"100%",maxHeight:"60vh"}} alt={d.title} src={'/api/v2/documents/'+d.id+'/pages/'+(d.selected_page||1)}/></figure>)}</section>
+    <section><h2>Detected changes</h2>{changes?.changes.length ? changes.changes.map(c => <p key={c.id}><strong>{c.declared ? 'Declared' : 'Undeclared'} · {c.element_name}</strong> — {c.explanation}</p>) : <p>No changes reported for the available comparison.</p>}</section>
+    <section><h2>Conditions and findings</h2>{!workspace.findings.some(f=>f.revision_id===active?.id)&&<p>No engineering findings recorded for this revision.</p>}{workspace.findings.filter(f => f.revision_id === active?.id).map(f => <div className="report-entry" key={f.id}><h3>{f.title}</h3><p>{f.verification_status.replaceAll('_',' ')} · {f.reason_for_reassessment}</p><p>{f.original_condition}</p><p>Evidence: {f.source_document_name || 'Unavailable'}{f.source_page ? `, page ${f.source_page}` : ''}</p><p>{f.recommended_action}</p></div>)}</section>
+    <section><h2>Public infrastructure and accessibility</h2>{impact?.domains.map(d => <div className="report-entry" key={d.domain}><h3>{d.title}</h3><p>{d.status.replaceAll('_',' ')} · {d.summary}</p>{d.evidence_limitations.map((l,i) => <p key={i}>{l}</p>)}</div>)}{impact?.missing_evidence.map((m,i) => <p key={i}>Missing: {m}</p>)}</section>
+    <section><h2>Investigation</h2>{run?<p>{run.inference_provenance==='live_model'?'Model-assisted':'Local'} review · {run.status.replaceAll('_',' ')} · {run.steps.length} checks recorded.</p>:<p>No saved review for this revision.</p>}</section>
+    <section><h2>Design alternatives</h2>{scenario && scenario.base_revision_id === active?.id ? [...scenario.alternatives,...(scenario.provisional_alternatives || [])].map(a => <div key={a.id}><h3>{a.label}</h3><p>{a.candidate_status || (a.feasible ? 'Feasible' : 'Not verified')} · {a.ranking_reason}</p><p>{a.missing_evidence.join('; ')}</p></div>) : <p>No candidate assessment for this revision.</p>}</section>
+    <section><h2>Human review and decision history</h2>{workspace.findings.filter(f=>f.engineer_note).map(f=><div className="report-entry" key={f.id}><h3>{f.title}</h3><p>{f.verification_status.replaceAll('_',' ')} · {f.engineer_note}</p></div>)} {workspace.events.filter(e=>e.actor==='engineer').map(e=><p key={e.id}>{new Date(e.created_at).toLocaleString()} · {e.event_type.replaceAll('_',' ')}</p>)}</section>
+    <section><h2>Review limitations</h2><p>Findings relate to supplied evidence and configured engineering assumptions. Absence of a detected conflict does not establish compliance. Human engineering review is required before any consequential action.</p></section>
+  </article>;
+}
