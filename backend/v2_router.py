@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import json
 import os
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -12,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pymupdf
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -110,7 +112,10 @@ def _db_write(data_dir: Path | None = None):
 
 
 def _require_project(db: sqlite3.Connection, project_id: str) -> sqlite3.Row:
+    from .app import fixtures_enabled
     row = db.execute("SELECT * FROM v2_projects WHERE id=?", (project_id,)).fetchone()
+    if row and not fixtures_enabled(Path(db.execute("PRAGMA database_list").fetchone()[2]).parent) and (row["is_demo"] or row["is_synthetic"] or db.execute("SELECT 1 FROM project_visibility WHERE project_id=? AND state='deleted'",(project_id,)).fetchone()):
+        row = None
     if not row:
         raise HTTPException(404, f"V2 project '{project_id}' not found.")
     return row
@@ -250,9 +255,10 @@ def demo_reset():
 # --- Projects & Revisions ---
 
 @router.get("/projects")
-def list_v2_projects():
+def list_v2_projects(archived: bool = False):
+    from .app import fixtures_enabled
     with _db() as db:
-        rows = db.execute("SELECT id, name, location, description, active_revision_id, is_demo, is_synthetic, plot_width_m, plot_depth_m, updated_at FROM v2_projects ORDER BY created_at").fetchall()
+        rows = db.execute("SELECT id, name, location, description, active_revision_id, is_demo, is_synthetic, plot_width_m, plot_depth_m, updated_at, (SELECT d.id FROM v2_documents d WHERE d.project_id=p.id AND d.revision_id=p.active_revision_id AND d.file_path IS NOT NULL AND d.role!='supporting' LIMIT 1) AS preview_id FROM v2_projects p WHERE (is_demo=0 AND is_synthetic=0 OR ?) AND COALESCE((SELECT state FROM project_visibility WHERE project_id=p.id),'active')=? ORDER BY updated_at DESC", (fixtures_enabled(_data_dir()), 'archived' if archived else 'active')).fetchall()
         return [dict(r) for r in rows]
 
 
@@ -281,7 +287,7 @@ def get_v2_project(project_id: str):
                 r["draft_base_revision_id"] = st["draft_base_revision_id"]
                 draft_revs.append(r)
         docs = [
-            {k: d[k] for k in d.keys() if k != "extracted_text"}
+            {**{k: d[k] for k in d.keys() if k != "extracted_text"}, "selected_page": json.loads(d["metadata"] or "{}").get("selected_page",1)}
             for d in db.execute("SELECT * FROM v2_documents WHERE project_id=? ORDER BY revision_id, drawing_id, id", (project_id,)).fetchall()
         ]
         findings = [
@@ -389,17 +395,17 @@ def get_changes(project_id: str, from_rev: str | None = None, to_rev: str | None
 
 
 @router.get("/projects/{project_id}/changes/overlay")
-def get_change_overlay(project_id: str, from_rev: str | None = None, to_rev: str | None = None, page: int = 1):
+def get_change_overlay(project_id: str, from_rev: str | None = None, to_rev: str | None = None, page: int = 1, revised_page: int | None = None, hide_text: bool = False):
     with _db() as db:
         proj = _require_project(db, project_id)
         src_id = from_rev or _get_baseline_id(db, project_id)
         dst_id = to_rev or proj["active_revision_id"]
-        src_doc = db.execute("SELECT file_path FROM v2_documents WHERE project_id=? AND revision_id=? AND drawing_id='A-101' LIMIT 1", (project_id, src_id)).fetchone()
-        dst_doc = db.execute("SELECT file_path FROM v2_documents WHERE project_id=? AND revision_id=? AND drawing_id='A-101' LIMIT 1", (project_id, dst_id)).fetchone()
+        src_doc = db.execute("SELECT file_path FROM v2_documents WHERE project_id=? AND revision_id=? AND file_path IS NOT NULL AND role!='supporting' ORDER BY created_at DESC LIMIT 1", (project_id, src_id)).fetchone()
+        dst_doc = db.execute("SELECT file_path FROM v2_documents WHERE project_id=? AND revision_id=? AND file_path IS NOT NULL AND role!='supporting' ORDER BY created_at DESC LIMIT 1", (project_id, dst_id)).fetchone()
     if not src_doc or not dst_doc or not Path(src_doc[0]).exists() or not Path(dst_doc[0]).exists():
         raise HTTPException(404, "Site plan PDFs for the selected revisions are unavailable.")
     try:
-        png_bytes, meta = render_pdf_change_overlay(Path(src_doc[0]), Path(dst_doc[0]), page)
+        png_bytes, meta = render_pdf_change_overlay(Path(src_doc[0]), Path(dst_doc[0]), page, revised_page, hide_text)
     except ValueError as err:
         raise HTTPException(422, str(err)) from err
     return Response(
@@ -420,12 +426,20 @@ def get_approval_dna(project_id: str, revision_id: str | None = None):
     with _db() as db:
         proj = _require_project(db, project_id)
         rev_id = revision_id or (proj["active_revision_id"] or None)
+        hist_doc_cnt = db.execute(
+            "SELECT COUNT(*) FROM v2_documents WHERE project_id=? AND (role IN ('authority', 'correspondence', 'noc', 'approval', 'letter') OR is_fictional_demo=1)",
+            (project_id,),
+        ).fetchone()[0]
+        resp_cnt = db.execute("SELECT COUNT(*) FROM v2_responses WHERE project_id=?", (project_id,)).fetchone()[0]
+        has_hist = bool(hist_doc_cnt > 0 or resp_cnt > 0)
         if not rev_id:
             return {
                 "project_id": project_id,
                 "setup_status": "setup_required",
                 "revision_id": None,
                 "conditions": [],
+                "dependency_paths": [],
+                "has_historical_correspondence": has_hist,
                 "reassessment_required_count": 0,
                 "insufficient_evidence_count": 0,
                 "supported_count": 0,
@@ -433,7 +447,75 @@ def get_approval_dna(project_id: str, revision_id: str | None = None):
                 "message": "Project has no active revision yet. Upload valid baseline geometry first.",
             }
         rev = _get_revision(db, project_id, rev_id)
-        return evaluate_conditions_for_revision(db, project_id, rev_id, json.loads(rev["site_geometry"] or "{}"), persist=False)
+        geom = json.loads(rev["site_geometry"] or "{}")
+        dna = evaluate_conditions_for_revision(db, project_id, rev_id, geom, persist=False)
+
+        # Dynamically assemble evidence-linked dependency paths from actual project records.
+        findings_rows = db.execute(
+            "SELECT id, payload, verification_status FROM v2_findings WHERE project_id=?",
+            (project_id,),
+        ).fetchall()
+        findings_by_cond: dict[str, dict[str, Any]] = {}
+        for fid, fraw, fstatus in findings_rows:
+            fp = json.loads(fraw or "{}")
+            fp["id"] = fid
+            fp["verification_status"] = fstatus
+            cid = fp.get("condition_id")
+            if cid:
+                findings_by_cond[str(cid)] = fp
+
+        imp = evaluate_community_impact(geom)
+        dom_by_name = {d["domain"]: d for d in imp.get("domains", [])}
+
+        dep_paths: list[dict[str, Any]] = []
+        if has_hist:
+            for c in dna.get("conditions", []):
+                cid = str(c.get("id") or "")
+                f = findings_by_cond.get(cid)
+                prop_key = str(c.get("property_key") or "")
+                # Map condition/property to matching societal domain summary
+                if "utility" in prop_key or "water" in prop_key or "elec" in prop_key or "dn300" in str(c.get("supporting_text", "")).lower():
+                    dom = dom_by_name.get("public_utilities")
+                elif "access" in prop_key or "wheelchair" in str(c.get("supporting_text", "")).lower():
+                    dom = dom_by_name.get("accessibility")
+                elif "crossing" in prop_key or "pedestrian" in prop_key:
+                    dom = dom_by_name.get("pedestrian_connectivity")
+                elif "emergency" in prop_key or "fire" in prop_key:
+                    dom = dom_by_name.get("emergency_access")
+                else:
+                    dom = None
+
+                rel_type = (
+                    "documented_dependency"
+                    if (c.get("source_document_id") and c.get("supporting_text"))
+                    else "observed_geometric_relationship"
+                )
+                dep_paths.append({
+                    "id": f"DEP-{cid}",
+                    "decision_id": c.get("source_decision_id") or cid,
+                    "condition_id": cid,
+                    "source_document_id": c.get("source_document_id"),
+                    "source_document_name": c.get("source_document_name") or c.get("referenced_drawing") or "Historical record",
+                    "source_page": c.get("source_page") or 1,
+                    "referenced_revision": c.get("referenced_revision") or rev_id,
+                    "documented_condition": c.get("supporting_text") or c.get("assessment_summary") or "",
+                    "original_property": prop_key or (f.get("element_affected") if f else "unspecified_property"),
+                    "expected_value": c.get("expected_value"),
+                    "expected_unit": c.get("expected_unit"),
+                    "observed_value": c.get("observed_value"),
+                    "observed_change": (f.get("reason_for_reassessment") if f else c.get("assessment_summary")),
+                    "affected_element": (f.get("element_id") if f else None) or (dom["domain"] if dom else None),
+                    "community_consequence": dom["summary"] if dom else c.get("assessment_summary"),
+                    "community_domain": dom["domain"] if dom else None,
+                    "community_status": dom["status"] if dom else None,
+                    "reassessment_status": (f.get("verification_status") if f else c.get("evidence_status")),
+                    "outstanding_evidence": (f.get("recommended_action") if f else "Verify updated revision against documented condition."),
+                    "relationship_type": rel_type,
+                })
+
+        dna["has_historical_correspondence"] = has_hist
+        dna["dependency_paths"] = dep_paths
+        return dna
 
 
 # --- Community Impact ---
@@ -451,7 +533,7 @@ def get_community_impact(project_id: str, revision_id: str | None = None, min_ac
                 "revision_id": rev_id,
                 "domains": [],
                 "missing_evidence": ["No baseline site geometry uploaded yet."],
-                "transparent_comparison_index": {"value": None, "assumptions": []},
+                "transparent_comparison_index": {"value": None, "assumptions": [], "weights": {}, "component_penalties": {}},
                 "message": "Project has no baseline revision yet. Upload valid site geometry to evaluate community impact.",
             }
         rev = _get_revision(db, project_id, rev_id)
@@ -585,6 +667,7 @@ def list_scenarios(project_id: str):
 
 
 class ApplyScenarioBody(BaseModel):
+    save_as_draft: bool = False
     alternative_id: str
 
 
@@ -629,6 +712,24 @@ def apply_scenario(project_id: str, scenario_id: str, body: ApplyScenarioBody):
             bounds = extract_plot_bounds(curr_geom)
             min_y = bounds[1] if bounds else 0.0
             new_geom["driveway"] = make_frontage_driveway(alt["driveway_center_x_m"], alt["driveway_width_m"], min_y=min_y)
+        if body.save_as_draft:
+            from .revision_service import get_active_revision_fingerprint
+            parent, fingerprint = get_active_revision_fingerprint(db, project_id)
+            draft = "ALT-" + uuid.uuid4().hex[:10].upper()
+            validation = _validate_site_geometry_payload(new_geom)
+            if not validation["valid"]:
+                raise HTTPException(422,"The proposed geometry requires correction before staging.")
+            now = _now()
+            db.execute("""INSERT INTO v2_revisions
+                (id,project_id,revision_code,label,stated_description,parent_revision_id,is_baseline,is_active,lifecycle_state,
+                 validation_summary,base_active_revision_id,base_evidence_fingerprint,site_geometry,created_at)
+                 VALUES (?,?,?,?,?,?,0,0,'draft',?,?,?,?,?)""",
+                (draft,project_id,draft,"Driveway alternative",f"Proposed driveway relocation from {scenario_id}",parent,
+                 json.dumps(validation),parent,fingerprint,json.dumps(new_geom),now))
+            db.execute("""INSERT INTO v2_audit_events (id,project_id,event_type,actor,detail,metadata,created_at)
+                VALUES (?,?,'draft_saved','engineer',?,?,?)""",(uuid.uuid4().hex,project_id,"Saved alternative "+draft,
+                json.dumps({"scenario_id":scenario_id,"alternative_id":body.alternative_id,"revision_id":draft}),now))
+            return {"draft_id":draft,"active_revision_id":parent}
         new_rev_id = f"REV-SCN-{uuid.uuid4().hex[:4].upper()}"
         ts = _now()
         from .revision_service import activate_committed_revision, demote_current_active_revisions
@@ -660,6 +761,8 @@ def apply_scenario(project_id: str, scenario_id: str, body: ApplyScenarioBody):
 # --- Autonomous Agent ---
 
 class InvestigateBody(BaseModel):
+    authorize_nvidia: bool = False
+    share_with: Literal["groq","gemini","nvidia"] | None = None
     goal: str = "Investigate design changes, reassess Approval DNA conditions, evaluate societal impacts, and prepare coordination tasks."
     execution_mode: Literal["offline_deterministic", "model_assisted_multiturn", "legacy_single_plan"] | None = None
     use_multiturn_loop: bool | None = None
@@ -704,6 +807,117 @@ def agent_investigate(project_id: str, body: InvestigateBody):
             provider_override=prov_norm,
             max_model_calls=body.max_model_calls,
         )
+
+@router.post("/projects/{project_id}/agent/jobs", status_code=202)
+def agent_start_offline_job(project_id: str, body: InvestigateBody):
+    from .investigation_jobs import start_job
+    from .ai_provider import _get_config, DEFAULT_PROVIDER_BASE_URLS
+    assisted = body.execution_mode == "model_assisted_multiturn"
+    if assisted:
+        if body.provider not in ("ollama","nvidia","groq","gemini"):
+            raise HTTPException(422,"Choose a supported model.")
+        if body.provider!="ollama" and body.share_with!=body.provider and not (
+            body.provider=="nvidia" and body.authorize_nvidia and not body.share_with
+        ):
+            raise HTTPException(422,"Confirm sharing with the selected provider for this review.")
+        _validate_requested_provider(body.provider)
+        cfg = _get_config(body.provider)
+        if not cfg["model_assist_enabled"] or cfg["allow_provider_fallback"]:
+            raise HTTPException(403,"Enable model assistance without fallback.")
+        if body.provider!="ollama":
+            if not cfg["has_key"]:
+                raise HTTPException(403,f"Configure {body.provider.upper()}_API_KEY in .env and restart.")
+            if cfg["base_url"].rstrip("/") not in ("",DEFAULT_PROVIDER_BASE_URLS[body.provider]):
+                raise HTTPException(403,"Use the official provider endpoint for project reviews.")
+        elif cfg["base_url"].rstrip("/") not in ("","http://127.0.0.1:11434"):
+            raise HTTPException(403,"Local endpoint required.")
+    elif body.execution_mode not in (None,"offline_deterministic") or body.provider not in (None,"deterministic_fallback") or body.use_multiturn_loop:
+        raise HTTPException(422,"Select a supported investigation mode.")
+    context=contextvars.copy_context()
+    data_dir = _data_dir()
+    with _db(data_dir) as db:
+        project = _require_project(db, project_id)
+        revision_id = project["active_revision_id"]
+
+    def worker(emit):
+        with _db_write(data_dir) as db:
+            current = _require_project(db, project_id)
+            if current["active_revision_id"] != revision_id:
+                raise RuntimeError("Active revision changed before job execution.")
+            def investigate(*args, **kwargs):
+                if body.provider in ("groq","gemini","nvidia"):
+                    from .ai_provider import live_inference_scope, investigation_budget_scope
+                    with live_inference_scope(authorized=True), investigation_budget_scope(max_calls=kwargs["max_model_calls"]):
+                        return run_investigation(*args, **kwargs)
+                return run_investigation(*args, **kwargs)
+            result = context.run(investigate, db, project_id, revision_id, body.goal,
+                                 execution_mode="model_assisted_multiturn" if assisted else "offline_deterministic",
+                                 use_multiturn_loop=assisted,
+                                 provider_override=body.provider if assisted else "deterministic_fallback",
+                                 max_model_calls=max(0,min(6,body.max_model_calls if body.max_model_calls is not None else 6)) if assisted else 0,
+                                 progress_callback=emit)
+            emit({"type": "verification_finished"})
+            return result
+    try:
+        return start_job(data_dir, project_id, revision_id, body.goal, worker)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.get("/projects/{project_id}/agent/jobs/{job_id}")
+def agent_job_status(project_id: str, job_id: str):
+    from .investigation_jobs import read_job
+    try:
+        return read_job(_data_dir(), project_id, job_id)
+    except (ValueError, FileNotFoundError):
+        raise HTTPException(404, "Investigation job not found.")
+
+
+@router.post("/projects/{project_id}/agent/jobs/{job_id}/cancel")
+def agent_cancel_job(project_id: str, job_id: str):
+    from .investigation_jobs import cancel_job
+    try:
+        return cancel_job(_data_dir(), project_id, job_id)
+    except (ValueError, FileNotFoundError):
+        raise HTTPException(404, "Investigation job not found.")
+
+
+class NvidiaSyntheticInvestigationBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision_id: Literal["REV-06", "REV-07", "REV-08", "REV-08B"]
+    goal: Literal["full", "accessibility", "utility", "emergency", "comparison"] = "full"
+    authorize_live: Literal[True]
+
+
+@router.post("/demo/nvidia-investigate")
+def nvidia_synthetic_investigation(body: NvidiaSyntheticInvestigationBody):
+    """Never reads the user's working database or uploads for external inference.
+    The explicit demo opt-in permits only fresh synthetic documents and fixed goals.
+    Results are ephemeral; no task, approval, or evidence in the user's project is edited.
+    """
+    from tempfile import TemporaryDirectory
+    from contextlib import closing
+    from .ai_provider import nvidia_synthetic_demo_enabled, live_inference_scope, investigation_budget_scope
+    from .migrations import migrate
+
+    if not nvidia_synthetic_demo_enabled():
+        raise HTTPException(403, "NVIDIA isolated synthetic demo is disabled by server policy.")
+    goals = {
+        "full": "Investigate design changes, reassess approval conditions, evaluate accessibility and public utility effects, and find less disruptive alternatives.",
+        "accessibility": "Check wheelchair accessibility and pedestrian connectivity.",
+        "utility": "Check water and electrical utility conflicts.",
+        "emergency": "Check emergency access.",
+        "comparison": "Compare revisions and identify undeclared geometric changes.",
+    }
+    with TemporaryDirectory(prefix="plotline-nvidia-demo-") as tmp:
+        data = Path(tmp)
+        with closing(sqlite3.connect(data / "demo.sqlite3")) as db:
+            migrate(db)
+            seed_al_safa_project(db, data, active_revision=body.revision_id)
+            with live_inference_scope(authorized=True), investigation_budget_scope(max_calls=4):
+                run = run_investigation(db, PROJECT_ID, body.revision_id, goals[body.goal],
+                    execution_mode="model_assisted_multiturn", provider_override="nvidia", max_model_calls=4)
+            return {**run, "synthetic_isolated_demo": True, "persisted_in_workspace": False}
 
 
 @router.get("/agent/tools")
@@ -1012,7 +1226,7 @@ def ai_provider_health():
 
 class CustomProjectBody(BaseModel):
     name: str = Field(min_length=2, max_length=120)
-    location: str = Field(default="Dubai, UAE", max_length=120)
+    location: str = Field(default="", max_length=120)
     description: str = Field(default="", max_length=500)
     plot_width_m: float = Field(default=60.0, gt=5.0, le=500.0)
     plot_depth_m: float = Field(default=45.0, gt=5.0, le=500.0)
@@ -1033,7 +1247,7 @@ def create_custom_project(body: CustomProjectBody):
         db.execute(
             """INSERT INTO v2_audit_events (id, project_id, event_type, actor, detail, metadata, created_at)
                VALUES (?, ?, 'custom_project_created', 'engineer', ?, ?, ?)""",
-            (uuid.uuid4().hex, pid, f"Created custom V2 project '{body.name.strip()}' (isolated from fictional Al Safa demo).", json.dumps({"project_id": pid}), ts),
+            (uuid.uuid4().hex, pid, f"Created project '{body.name.strip()}'.", json.dumps({"project_id": pid}), ts),
         )
     return {"id": pid, "name": body.name.strip(), "setup_status": "setup_required", "input_mode": "unsupported_manual_review"}
 
@@ -1132,6 +1346,244 @@ def upload_custom_revision(project_id: str, body: UploadGeometryBody):
         imp = evaluate_community_impact(body.site_geometry)
         dna = evaluate_conditions_for_revision(db, project_id, rev_id, body.site_geometry, persist=True)
         return {"revision_id": rev_id, "is_baseline": bool(is_first_baseline), "is_draft": False, "lifecycle_state": "active", "validation": validation, "input_mode": body.input_mode, "community_impact": imp, "approval_dna": dna}
+
+
+# --- Supported Vector PDF Ingestion (Plotline M14) ---
+
+@router.post("/projects/{project_id}/pdf/extract")
+async def extract_pdf_revision(
+    project_id: str,
+    file: UploadFile = File(...),
+    page_number: int = Form(1),
+    calibration_override_json: str = Form(""),
+    role_overrides_json: str = Form(""),
+    coordinate_reference: str = Form("LOCAL_PLOT_METRES"),
+):
+    """Upload a supported vector engineering PDF and extract calibrated geometry preview without mutating active state."""
+    from .pdf_vector_extractor import extract_vector_pdf_geometry
+
+    with _db() as db:
+        _require_project(db, project_id)
+
+    raw_bytes = await file.read()
+    if len(raw_bytes) > 25 * 1024 * 1024:
+        raise HTTPException(413, "PDF exceeds 25 MB limit.")
+
+    try:
+        cal_ovr = json.loads(calibration_override_json) if calibration_override_json.strip() else None
+    except Exception:
+        raise HTTPException(422, "Invalid calibration_override_json.")
+    try:
+        role_ovr = json.loads(role_overrides_json) if role_overrides_json.strip() else None
+    except Exception:
+        raise HTTPException(422, "Invalid role_overrides_json.")
+
+    upload_id = f"UPL-{uuid.uuid4().hex[:10].upper()}"
+    up_dir = _data_dir() / "uploads" / project_id
+    up_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(file.filename or "drawing.pdf").name
+    stored_path = up_dir / f"{upload_id}.pdf"
+    stored_path.write_bytes(raw_bytes)
+    (up_dir / f"{upload_id}.meta.json").write_text(
+        json.dumps({"upload_id": upload_id, "filename": safe_name, "size_bytes": len(raw_bytes)}),
+        encoding="utf-8",
+    )
+
+    extraction = extract_vector_pdf_geometry(
+        raw_bytes,
+        page_number=page_number,
+        calibration_override=cal_ovr,
+        role_overrides=role_ovr,
+        coordinate_reference=coordinate_reference.strip() or "LOCAL_PLOT_METRES",
+    )
+    return {
+        "upload_id": upload_id,
+        "filename": safe_name,
+        **extraction,
+    }
+
+
+class CommitPdfRevisionBody(BaseModel):
+    upload_id: str = Field(min_length=4, max_length=40)
+    revision_code: str = Field(min_length=1, max_length=24)
+    stated_description: str = Field(default="", max_length=500)
+    drawing_id: str = Field(default="A-101", max_length=32)
+    page_number: int = Field(default=1, ge=1, le=50)
+    save_as_draft: bool = False
+    confirmed_by_engineer: bool = False
+    calibration_override: dict[str, Any] | None = None
+    role_overrides: dict[str, str] | None = None
+    coordinate_reference: str = Field(default="LOCAL_PLOT_METRES", max_length=64)
+
+
+@router.post("/projects/{project_id}/pdf/commit-revision", status_code=201)
+def commit_pdf_revision(project_id: str, body: CommitPdfRevisionBody):
+    """Commit a previously extracted vector PDF as a baseline, revision, or isolated draft."""
+    from .pdf_vector_extractor import SINGLETON_ROLES, extract_vector_pdf_geometry
+    from .revision_service import (
+        assert_project_revision_invariants,
+        demote_current_active_revisions,
+        get_active_revision_fingerprint,
+    )
+
+    # Reject duplicate singleton role assignments in explicit engineer overrides.
+    if body.role_overrides:
+        seen_singletons: dict[str, str] = {}
+        for oid, r_name in body.role_overrides.items():
+            if r_name in SINGLETON_ROLES:
+                if r_name in seen_singletons:
+                    raise HTTPException(
+                        422,
+                        f"Conflicting duplicate role assignment: '{r_name}' assigned to both '{seen_singletons[r_name]}' and '{oid}'.",
+                    )
+                seen_singletons[r_name] = oid
+
+    if not re.fullmatch(r"UPL-[A-F0-9]{6,16}", body.upload_id.strip().upper()):
+        raise HTTPException(422, "Invalid upload_id format.")
+    up_id = body.upload_id.strip().upper()
+    up_dir = _data_dir() / "uploads" / project_id
+    pdf_path = up_dir / f"{up_id}.pdf"
+    if not pdf_path.is_file():
+        raise HTTPException(404, f"Uploaded PDF '{up_id}' not found for project '{project_id}'.")
+    meta_path = up_dir / f"{up_id}.meta.json"
+    orig_name = json.loads(meta_path.read_text(encoding="utf-8")).get("filename", f"{up_id}.pdf") if meta_path.is_file() else f"{up_id}.pdf"
+    raw_bytes = pdf_path.read_bytes()
+
+    extraction = extract_vector_pdf_geometry(
+        raw_bytes,
+        page_number=body.page_number,
+        calibration_override=body.calibration_override,
+        role_overrides=body.role_overrides,
+        coordinate_reference=body.coordinate_reference.strip() or "LOCAL_PLOT_METRES",
+    )
+    if not body.save_as_draft:
+        if not extraction.get("calibration_confirmed") or not extraction.get("site_geometry"):
+            raise HTTPException(
+                422,
+                f"PDF extraction requires calibration or manual review before committing: {'; '.join(extraction.get('warnings') or extraction.get('errors') or ['uncalibrated'])}",
+            )
+        crit_amb = extraction.get("critical_ambiguities") or []
+        if crit_amb:
+            raise HTTPException(
+                422,
+                f"Unresolved critical element ambiguity ({', '.join(crit_amb)}). Explicitly assign or confirm these roles before activating revision.",
+            )
+
+    site_geom = extraction.get("site_geometry") or {
+        "coordinate_reference": body.coordinate_reference.strip() or "LOCAL_PLOT_METRES",
+        "units": "metres",
+        "input_mode": "unsupported_manual_review",
+    }
+    input_mode = "engineer_confirmed_geometry" if (body.confirmed_by_engineer or body.role_overrides or body.calibration_override) else extraction["input_mode"]
+    site_geom["input_mode"] = input_mode
+    validation = _validate_site_geometry_payload(site_geom)
+    if not body.save_as_draft and (not validation["calibration_valid"] or validation["plot_boundary_status"] != "valid" or validation.get("invalid_layers")):
+        raise HTTPException(422, f"Extracted geometry failed validation: {'; '.join(validation['errors'])}")
+
+    actual_page_count = int(extraction.get("page_count") or 1)
+    actual_has_text = 1 if extraction.get("has_text") else 0
+    actual_pages_text = extraction.get("extracted_pages_text") or []
+    src_obj_ids = {
+        r: (site_geom[r].get("source_object_id") if isinstance(site_geom.get(r), dict) else None)
+        for r in (extraction.get("extracted_roles") or [])
+    }
+
+    with _db_write() as db:
+        proj = _require_project(db, project_id)
+        parent_id = proj["active_revision_id"] or None
+        ts = _now()
+        rev_id = body.revision_code.strip().upper()
+        if db.execute("SELECT 1 FROM v2_revisions WHERE project_id=? AND id=?", (project_id, rev_id)).fetchone():
+            raise HTTPException(409, f"Revision '{rev_id}' already exists and is immutable.")
+
+        doc_id = f"DOC-PDF-{uuid.uuid4().hex[:8].upper()}"
+        db.execute(
+            """INSERT OR REPLACE INTO v2_documents
+               (id, project_id, revision_id, drawing_id, title, filename, discipline, role, revision_label,
+                page_count, extraction_method, has_text, is_fictional_demo, referenced_drawing, referenced_revision,
+                file_path, extracted_text, metadata, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'architecture', 'uploaded_vector_pdf', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)""",
+            (
+                doc_id,
+                project_id,
+                rev_id,
+                body.drawing_id.strip().upper() or "A-101",
+                f"Uploaded Vector PDF — {orig_name}",
+                orig_name,
+                rev_id,
+                actual_page_count,
+                input_mode,
+                actual_has_text,
+                body.drawing_id.strip().upper() or "A-101",
+                rev_id,
+                str(pdf_path),
+                json.dumps(actual_pages_text),
+                json.dumps({
+                    "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                    "upload_id": up_id,
+                    "selected_page": body.page_number,
+                    "calibration": extraction.get("calibration"),
+                    "extracted_roles": extraction.get("extracted_roles") or [],
+                    "source_object_ids": src_obj_ids,
+                    "plot_boundary_confidence": extraction.get("plot_boundary_confidence"),
+                    "text_blocks": (extraction.get("text_blocks") or [])[:80],
+                    "input_mode": input_mode,
+                }),
+                ts,
+            ),
+        )
+
+        if body.save_as_draft:
+            base_act_id, base_fp = get_active_revision_fingerprint(db, project_id)
+            d_state = "draft" if validation["valid"] else "validation_failed"
+            db.execute(
+                """INSERT INTO v2_revisions
+                   (id, project_id, revision_code, label, stated_description, parent_revision_id,
+                    is_baseline, is_active, lifecycle_state, validation_summary, base_active_revision_id, base_evidence_fingerprint, site_geometry, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)""",
+                (rev_id, project_id, rev_id, f"Draft {rev_id} ({input_mode})", body.stated_description, parent_id, d_state, json.dumps(validation), base_act_id, base_fp, json.dumps(site_geom), ts),
+            )
+            return {
+                "revision_id": rev_id,
+                "document_id": doc_id,
+                "is_baseline": False,
+                "is_draft": True,
+                "input_mode": input_mode,
+                "calibration": extraction.get("calibration"),
+                "validation": validation,
+                "extraction_warnings": extraction.get("warnings") or [],
+            }
+
+        has_baseline = db.execute("SELECT 1 FROM v2_revisions WHERE project_id=? AND is_baseline=1 AND lifecycle_state NOT IN ('draft', 'validation_failed', 'validated', 'archived') LIMIT 1", (project_id,)).fetchone() is not None
+        is_first_baseline = 0 if has_baseline else 1
+        demote_current_active_revisions(db, project_id)
+        db.execute(
+            """INSERT INTO v2_revisions
+               (id, project_id, revision_code, label, stated_description, parent_revision_id,
+                is_baseline, is_active, lifecycle_state, validation_summary, site_geometry, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'active', ?, ?, ?)""",
+            (rev_id, project_id, rev_id, f"Revision {rev_id} ({input_mode})", body.stated_description, parent_id, is_first_baseline, json.dumps(validation), json.dumps(site_geom), ts),
+        )
+        db.execute(
+            "UPDATE v2_projects SET active_revision_id=?, setup_status='ready', updated_at=? WHERE id=?",
+            (rev_id, ts, project_id),
+        )
+        assert_project_revision_invariants(db, project_id)
+        imp = evaluate_community_impact(site_geom)
+        dna = evaluate_conditions_for_revision(db, project_id, rev_id, site_geom, persist=True)
+        return {
+            "revision_id": rev_id,
+            "document_id": doc_id,
+            "is_baseline": bool(is_first_baseline),
+            "is_draft": False,
+            "input_mode": input_mode,
+            "calibration": extraction.get("calibration"),
+            "extracted_roles": extraction.get("extracted_roles") or [],
+            "validation": validation,
+            "extraction_warnings": extraction.get("warnings") or [],
+            "community_impact": imp,
+            "approval_dna": dna,
+        }
 
 
 # --- Draft Preview, Edit, Promote & Discard ---
@@ -1373,7 +1825,9 @@ def get_regulatory():
 @router.get("/documents/{doc_id}/file")
 def v2_document_file(doc_id: str):
     with _db() as db:
-        row = db.execute("SELECT file_path, filename FROM v2_documents WHERE id=?", (doc_id,)).fetchone()
+        row = db.execute("SELECT file_path, filename, project_id FROM v2_documents WHERE id=?", (doc_id,)).fetchone()
+        if row:
+            _require_project(db,row[2])
     if not row or not row[0] or not Path(row[0]).exists():
         raise HTTPException(404, "Document file not found.")
     return FileResponse(row[0], media_type="application/pdf", filename=row[1], content_disposition_type="inline")
@@ -1382,7 +1836,9 @@ def v2_document_file(doc_id: str):
 @router.get("/documents/{doc_id}/pages/{page}")
 def v2_render_page(doc_id: str, page: int):
     with _db() as db:
-        row = db.execute("SELECT file_path, page_count FROM v2_documents WHERE id=?", (doc_id,)).fetchone()
+        row = db.execute("SELECT file_path, page_count, project_id FROM v2_documents WHERE id=?", (doc_id,)).fetchone()
+        if row:
+            _require_project(db,row[2])
     if not row or not row[0] or not Path(row[0]).exists():
         raise HTTPException(404, "Document not found.")
     if page < 1 or page > row[1]:
@@ -1539,6 +1995,9 @@ def patch_condition(project_id: str, condition_id: str, body: ConditionPatchBody
             params.extend([project_id, condition_id])
             db.execute(f"UPDATE v2_conditions SET {', '.join(updates)} WHERE project_id=? AND id=?", params)
 
+        if target_vstate is not None:
+            state={"verified":"Confirmed","pending_review":"Reassessment required","unverified_extracted":"Proposed"}.get(target_vstate,target_vstate.title())
+            db.execute("UPDATE project_records SET payload=json_set(payload,'$.status',?), updated_at=? WHERE id=? AND project_id=? AND kind='requirement'",(state,ts,condition_id,project_id))
         # Recompute & persist condition_fingerprint + updated_at on every edit
         _, new_fp, _ = get_condition_state_and_fingerprint(db, project_id, condition_id)
         cond_cols = {r[1] for r in db.execute("PRAGMA table_info(v2_conditions)").fetchall()}
@@ -1633,3 +2092,214 @@ def get_custom_project_template():
             "site_geometry": r02_geom,
         },
     }
+
+class ProjectEdit(BaseModel):
+    name: str = Field(min_length=2,max_length=120)
+    location: str = Field(default="",max_length=120)
+    state: str = "active"
+    confirmation: str = ""
+
+
+@router.patch("/projects/{project_id}/details")
+def edit_project(project_id: str, body: ProjectEdit):
+    with _db_write() as db:
+        project = _require_project(db, project_id)
+        if body.state not in ("active","archived","deleted") or len(body.name.strip()) < 2:
+            raise HTTPException(422,"Check project name and status.")
+        if body.state == "deleted" and body.confirmation != project["name"]:
+            raise HTTPException(409,"Type the current project name to confirm.")
+        db.execute("INSERT OR REPLACE INTO project_visibility VALUES (?,?)",(project_id,body.state))
+        db.execute("UPDATE v2_projects SET name=?,location=?,updated_at=? WHERE id=?",(body.name.strip(),body.location.strip(),_now(),project_id))
+        db.execute("INSERT INTO v2_audit_events (id,project_id,event_type,actor,detail,metadata,created_at) VALUES (?,?,?,'engineer',?,'{}',?)",(uuid.uuid4().hex,project_id,"project_updated",body.name+" / "+body.state,_now()))
+    return {"ok":True}
+
+
+@router.get("/projects/{project_id}/activity")
+def project_activity(project_id: str, search: str = "", offset: int = Query(0,ge=0)):
+    with _db() as db:
+        _require_project(db,project_id)
+        return [{**dict(row),"metadata":json.loads(row["metadata"] or "{}")} for row in db.execute(
+            """SELECT * FROM v2_audit_events WHERE project_id=? AND instr(lower(detail || ' ' || event_type || ' ' || actor),lower(?))>0
+               ORDER BY created_at DESC,rowid DESC LIMIT 51 OFFSET ?""",(project_id,search.strip(),offset))]
+
+
+@router.get("/projects/{project_id}/records")
+def project_records(project_id: str, kind: str):
+    with _db() as db:
+        _require_project(db,project_id)
+        return [dict(r) | {"payload":json.loads(r["payload"])} for r in db.execute("SELECT * FROM project_records WHERE project_id=? AND kind=? ORDER BY updated_at DESC",(project_id,kind))]
+
+
+@router.post("/projects/{project_id}/records/{kind}")
+def save_record(project_id: str, kind: str, body: dict[str,Any]):
+    if kind not in ("issue","requirement","drawing") or not str(body.get("title","")).strip():
+        raise HTTPException(422,"A record type and title are required.")
+    with _db_write() as db:
+        project = _require_project(db,project_id)
+        rid = body.pop("id",None)
+        if rid and not db.execute("SELECT 1 FROM project_records WHERE id=? AND project_id=? AND kind=?",(rid,project_id,kind)).fetchone():
+            raise HTTPException(404,"Record unavailable.")
+        if kind=="issue" and body.get("requirementId") and not db.execute("SELECT 1 FROM project_records WHERE id=? AND project_id=? AND kind='requirement'",(body["requirementId"],project_id)).fetchone():
+            raise HTTPException(422,"Select a requirement from this project.")
+        if kind=="issue":
+            old=db.execute("SELECT payload FROM project_records WHERE id=? AND project_id=?",(rid,project_id)).fetchone()
+            previous=json.loads(old[0]) if old else {}
+            thread=previous.get("thread",[])
+            if not thread and previous.get("comments"):
+                thread=[{"text":previous["comments"],"at":None}]
+            comment=str(body.pop("comments","")).strip()
+            if comment:
+                thread.append({"text":comment,"at":_now()})
+            body["thread"]=thread
+            body["comments"]=" | ".join(entry["text"] for entry in thread)
+        if body.get("status")=="Resolved" and not str(body.get("evidence","")).strip():
+            raise HTTPException(422,"Provide resolution evidence.")
+        rid = rid or uuid.uuid4().hex
+        ts = _now()
+        if body.get("status") in ("Resolved","Confirmed"):
+            body["revision"]=project["active_revision_id"]
+        body.setdefault("revision",project["active_revision_id"])
+        source=body.get("attachment") or "MANUAL"
+        if source!="MANUAL":
+            doc=db.execute("SELECT filename,page_count FROM v2_documents WHERE id=? AND project_id=? AND role='supporting'",(source,project_id)).fetchone()
+            if not doc:
+                raise HTTPException(404,"Evidence unavailable.")
+            body["document"]=doc["filename"]
+            if kind=="requirement" and str(body.get("page") or 1).isdecimal() and int(body.get("page") or 1)>doc["page_count"]:
+                raise HTTPException(422,"Page exceeds document length.")
+        if kind=="requirement":
+            page=str(body.get("page") or "1")
+            if not page.isdecimal() or not 1<=int(page)<=200:
+                raise HTTPException(422,"Choose a page from 1 to 200.")
+            verified=body.get("status")=="Confirmed"
+            state="verified" if verified else "pending_review"
+            values=(body.get("document") or "Manual requirement",int(page),str(body["title"])+" "+str(body.get("description","")),body.get("element"),state)
+            existing=db.execute("SELECT id FROM v2_conditions WHERE id=? AND project_id=?",(rid,project_id)).fetchone()
+            if existing:
+                db.execute("UPDATE v2_conditions SET source_document_id=?,source_document_name=?,source_page=?,supporting_text=?,subject_element_type=?,verification_state=?,evidence_status='insufficient_evidence' WHERE id=? AND project_id=?",(source,*values,rid,project_id))
+            else:
+                db.execute("""INSERT INTO v2_conditions
+                (id,project_id,source_document_id,source_document_name,source_page,supporting_text,subject_element_type,verification_state,
+                related_element_ids,condition_type,operator,expected_value,evidence_status,recorded_revision,recorded_at,dependencies,reassessment_history,info_category)
+                VALUES (?,?,?,?,?,?,?,?,'[]','manual_review','review','null','insufficient_evidence',?,?,'[]','[]','explicit_condition')""",
+                (rid,project_id,source,*values,project["active_revision_id"],ts))
+        payload = json.dumps(body,allow_nan=False)
+        if len(payload)>16000000:
+            raise HTTPException(413,"Record exceeds 16 MB.")
+        db.execute("INSERT OR REPLACE INTO project_records VALUES (?,?,?,?,?)",(rid,project_id,kind,payload,ts))
+        db.execute("UPDATE v2_projects SET updated_at=? WHERE id=?",(ts,project_id))
+        db.execute("INSERT INTO v2_audit_events (id,project_id,event_type,actor,detail,metadata,created_at) VALUES (?,?,?,'engineer',?,?,?)",(uuid.uuid4().hex,project_id,kind+"_updated",str(body["title"])[:200],json.dumps({"record":rid,"status":body.get("status"),"revision_id":body.get("revision"),"document_id":body.get("attachment")}),ts))
+    return {"id":rid}
+
+class SheetPair(BaseModel):
+    baseline: str
+    current: str
+    hide_text: bool = True
+    margin: int = Field(default=0, ge=0, le=40)
+    side: Literal["right", "bottom"] = "right"
+    use_saved: bool = True
+
+
+@router.post("/projects/{project_id}/sheet-review")
+def sheet_review(project_id: str, pair: SheetPair):
+    from .sheet_review import compare, decode
+    if pair.baseline == pair.current:
+        raise HTTPException(422, "Select two different sheets.")
+    with _db() as db:
+        _require_project(db, project_id)
+        sheets = {r[0]: json.loads(r[1]) for r in db.execute(
+            "SELECT id,payload FROM project_records WHERE project_id=? AND kind='drawing' AND id IN (?,?)",
+            (project_id, pair.baseline, pair.current))}
+    if len(sheets) != 2:
+        raise HTTPException(404, "Sheet unavailable in this project.")
+    current = sheets[pair.current]
+    try:
+        manual = None
+        if pair.use_saved and current.get("reference") == pair.baseline:
+            manual = json.loads(current["registration"])
+        return compare(decode(sheets[pair.baseline]), decode(current), manual, pair.hide_text, pair.margin, pair.side)
+    except Exception as exc:
+        from .sheet_review import ALIGN
+        raise HTTPException(422, ALIGN if str(exc)==ALIGN else "Could not read these sheets. Reimport the source pages.") from exc
+
+
+@router.get("/projects/{project_id}/requirements/{rid}/citation")
+def sheet_citation(project_id: str, rid: str):
+    from .sheet_review import citation
+    with _db() as db:
+        _require_project(db, project_id)
+        try:
+            result = citation(db, project_id, rid)
+        except (ValueError, OSError, RuntimeError, TypeError):
+            result = None
+    if not result:
+        raise HTTPException(422, "Confirm the requirement and copy 12 to 2,000 characters from its attached PDF page into Evidence.")
+    return result
+
+
+@router.post("/projects/{project_id}/render-sheet")
+def render_sheet(project_id: str, file: UploadFile, page: int = Query(1,ge=1,le=200)):
+    import base64
+    with _db() as db:
+        _require_project(db,project_id)
+    raw=file.file.read(20*1024*1024+1)
+    if len(raw)>20*1024*1024:
+        raise HTTPException(413,"Use a file smaller than 20 MB.")
+    if not raw.startswith((b"%PDF-",bytes.fromhex("89504e470d0a1a0a"),bytes.fromhex("ffd8ff"))):
+        raise HTTPException(422,"Choose a PDF, PNG or JPEG file.")
+    try:
+        with pymupdf.open(stream=raw) as doc:
+            if doc.needs_pass or not page<=len(doc)<=200:
+                raise ValueError
+            sheet=doc[page-1]
+            from .sheet_review import describe
+            factor=min(2400/max(sheet.rect.width,sheet.rect.height),4)
+            if not doc.is_pdf:
+                factor=min(factor, 4/3)
+            data=sheet.get_pixmap(matrix=pymupdf.Matrix(factor,factor),alpha=False).tobytes("png")
+            if len(data)>11000000:
+                raise HTTPException(413,"Reduce the drawing resolution.")
+            return {"image":"data:image/png;base64,"+base64.b64encode(data).decode(),
+                    "analysis":describe(sheet) if doc.is_pdf else "{}"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(422,"Check file integrity, encryption and page number.") from exc
+
+@router.post("/projects/{project_id}/supporting-file",status_code=201)
+def supporting_file(project_id: str, file: UploadFile):
+    raw=file.file.read(20*1024*1024+1)
+    if len(raw)>20*1024*1024 or not raw.startswith(b"%PDF-"):
+        raise HTTPException(422,"Select a PDF up to 20 MB.")
+    try:
+        with pymupdf.open(stream=raw,filetype="pdf") as pdf:
+            if pdf.needs_pass or not 1<=len(pdf)<=200:
+                raise ValueError
+            count=len(pdf)
+            excerpt=pdf[0].get_text()[:2000]
+            candidates=[]
+            for page in pdf:
+                for line in page.get_text().splitlines():
+                    if re.search(r"\b(shall|must|required|minimum|maximum|at least|no less than|no more than|prohibited)\b",line,re.I):
+                        candidates.append({"page":page.number+1,"text":line.strip()[:500]})
+                    if len(candidates)>=50:
+                        break
+                if len(candidates)>=50:
+                    break
+    except Exception as exc:
+        raise HTTPException(422,"Use an unencrypted PDF with 1 to 200 pages.") from exc
+    did=uuid.uuid4().hex
+    path=_data_dir()/(did+".pdf")
+    name=Path(file.filename or "Evidence.pdf").name[:160]
+    try:
+        with _db_write() as db:
+            proj=_require_project(db,project_id)
+            path.write_bytes(raw)
+            db.execute("""INSERT INTO v2_documents
+            (id,project_id,revision_id,title,filename,discipline,role,revision_label,page_count,extraction_method,has_text,is_fictional_demo,file_path,created_at)
+            VALUES (?,?,?, ?,?,'review','supporting',?,?,'pdf',?,0,?,?)""",
+            (did,project_id,proj["active_revision_id"],name,name,proj["active_revision_id"],count,int(bool(excerpt)),str(path),_now()))
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return {"id":did,"name":name,"excerpt":excerpt,"candidates":candidates}

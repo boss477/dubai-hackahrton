@@ -1,307 +1,151 @@
-import { useState } from 'react';
-import { ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
-import type { SiteGeometry } from '../types';
+import { useEffect, useId, useRef, useState } from 'react';
+import { ZoomIn, ZoomOut, Maximize2, Layers } from 'lucide-react';
+import type { Geometry, SiteGeometry } from '../types';
 
 interface Props {
   siteGeometry: SiteGeometry;
-  baselineDrivewayBbox?: number[];
-  candidateDriveway?: { center_x_m: number; width_m: number; label: string; feasible: boolean };
+  baselineGeometry?: SiteGeometry;
+  candidateDriveway?: { center_x_m: number; width_m: number; label: string; feasible: boolean; geometry?: Geometry };
+  requestedPosition?: { center: number; width: number };
   undeclaredDriveway?: boolean;
   draggable?: boolean;
   onDrivewayCenterChange?: (x: number) => void;
   onSelectElement?: (id: string) => void;
+  selectedElementId?: string;
 }
-
-const SCALE = 12; // SVG units per metre
-const PAD_X = 48;
-
-function extractPlotExtent(siteGeometry: SiteGeometry) {
-  const pb = siteGeometry.plot_boundary;
-  const bb = pb?.bbox;
-  if (bb && bb.length === 4 && bb[2] > bb[0] && bb[3] > bb[1]) {
-    return { minX: bb[0], maxX: bb[2], minY: bb[1] - 10, maxY: bb[3] + 3 };
+type XY = [number, number];
+type Bounds = [number, number, number, number];
+const validPoint = (v: unknown): v is XY => Array.isArray(v) && v.length >= 2 && typeof v[0] === 'number' && Number.isFinite(v[0]) && typeof v[1] === 'number' && Number.isFinite(v[1]);
+function points(v: unknown): XY[] {
+  return validPoint(v) ? [v] : Array.isArray(v) ? v.flatMap(points) : [];
+}
+export function geometryBounds(g?: Geometry): Bounds | undefined {
+  if (!g) return;
+  const line = (v: unknown) => Array.isArray(v) && v.length >= 2 && v.every(validPoint);
+  const ring = (v: unknown) => Array.isArray(v) && v.length >= 4 && v.every(validPoint) && v[0][0] === v[v.length-1][0] && v[0][1] === v[v.length-1][1];
+  const polygon = (v: unknown) => Array.isArray(v) && v.length > 0 && v.every(ring);
+  const coordinates = g.coordinates;
+  const valid = g.type === 'Point' ? validPoint(coordinates)
+    : g.type === 'LineString' ? line(coordinates)
+    : g.type === 'MultiLineString' ? Array.isArray(coordinates) && coordinates.length > 0 && coordinates.every(line)
+    : g.type === 'Polygon' ? polygon(coordinates)
+    : g.type === 'MultiPolygon' ? Array.isArray(coordinates) && coordinates.length > 0 && coordinates.every(polygon)
+    : false;
+  if (!valid) return;
+  const ps = points(coordinates);
+  if (ps.length) return [Math.min(...ps.map(p=>p[0])), Math.min(...ps.map(p=>p[1])), Math.max(...ps.map(p=>p[0])), Math.max(...ps.map(p=>p[1]))];
+  return;
+}
+export function drivewayDimensions(g?: Geometry) {
+  const b = geometryBounds(g);
+  if (!b || b[2] <= b[0]) return null;
+  return { center: Number.isFinite(g?.center_x_m) ? g!.center_x_m! : (b[0]+b[2])/2, width: Number.isFinite(g?.width_m) && g!.width_m! > 0 ? g!.width_m! : b[2]-b[0] };
+}
+const layers: {key: keyof SiteGeometry; label: string; color: string; fill: string; id: string}[] = [
+  {key:'public_road_frontage', label:'Road frontage', color:'#969c9b', fill:'#e6e8e5', id:'ROAD'},
+  {key:'plot_boundary', label:'Plot boundary', color:'#454d53', fill:'#f9faf7', id:'PLOT'},
+  {key:'building_footprint', label:'Building footprint', color:'#71828a', fill:'#dce3e7', id:'BUILDING'},
+  {key:'public_pavement', label:'Public pavement', color:'#73998c', fill:'#cde4d9', id:'PAVEMENT'},
+  {key:'water_corridor', label:'Water corridor', color:'#2580bd', fill:'#b8def4', id:'WATER'},
+  {key:'electrical_corridor', label:'Electrical corridor', color:'#b88832', fill:'#f5e4bc', id:'ELECTRICAL'},
+  {key:'emergency_corridor', label:'Emergency corridor', color:'#9e6b54', fill:'#edddd3', id:'EMERGENCY'},
+  {key:'parking_ramp', label:'Parking ramp', color:'#6b7781', fill:'#cdd5db', id:'RAMP'},
+  {key:'pedestrian_route_main', label:'Pedestrian route', color:'#157960', fill:'#8ec9b9', id:'PEDESTRIAN'},
+  {key:'accessible_route_branch', label:'Accessible route', color:'#13775e', fill:'#8ec9b9', id:'ACCESSIBLE'},
+  {key:'pedestrian_crossing', label:'Crossing', color:'#334b52', fill:'#a1b5b7', id:'CROSSING'},
+  {key:'pedestrian_entrance', label:'Pedestrian entrance', color:'#126a56', fill:'#126a56', id:'ENTRANCE'},
+  {key:'driveway', label:'Vehicle driveway', color:'#6052aa', fill:'#c9c1ed', id:'DRIVEWAY'},
+];
+export function SiteCanvas({ siteGeometry, baselineGeometry, candidateDriveway, requestedPosition, undeclaredDriveway, draggable, onDrivewayCenterChange, onSelectElement, selectedElementId }: Props) {
+  const [zoom,setZoom]=useState(1);
+  const [pan,setPan]=useState({x:0,y:0});
+  const [drag,setDrag]=useState<{x:number;y:number;px:number;py:number;driveway:boolean}|null>(null);
+  const [hidden,setHidden]=useState<string[]>([]);
+  const [mode,setMode]=useState<'overlay'|'current'|'baseline'>('overlay');
+  const [selected,setSelected]=useState('driveway');
+  const svgRef=useRef<SVGSVGElement>(null);
+  useEffect(()=>{
+    const el=svgRef.current;
+    if(!el)return;
+    const fitLabels=()=>{const m=el.getScreenCTM(); if(m?.a)el.style.setProperty('--label-size',Math.min(30,Math.max(8,14/m.a))+'px')};
+    const observer=new ResizeObserver(fitLabels);observer.observe(el);fitLabels();
+    return ()=>observer.disconnect()
+  },[zoom,siteGeometry]);
+  const clipId=useId();
+  const active=mode==='baseline' && baselineGeometry ? baselineGeometry : siteGeometry;
+  const unitLabel = active.units || 'unverified units';
+  const isMetres = /^(m|metres?|meters?)$/i.test(unitLabel);
+  const old=baselineGeometry?.driveway;
+  const all=[...layers.flatMap(l=>[siteGeometry[l.key],baselineGeometry?.[l.key]]),candidateDriveway?.geometry].filter((g):g is Geometry=>!!g && typeof g==='object' && 'coordinates' in g);
+  const bounds=all.map(geometryBounds).filter((b):b is Bounds=>!!b);
+  const extent:Bounds=bounds.length?[Math.min(...bounds.map(b=>b[0])),Math.min(...bounds.map(b=>b[1])),Math.max(...bounds.map(b=>b[2])),Math.max(...bounds.map(b=>b[3]))]:[0,0,1,1];
+  const scale=Math.min(760/Math.max(extent[2]-extent[0],1),510/Math.max(extent[3]-extent[1],1));
+  const X=(x:number)=>50+(x-extent[0])*scale;
+  const Y=(y:number)=>42+(extent[3]-y)*scale;
+  const w=(extent[2]-extent[0])*scale+100, h=(extent[3]-extent[1])*scale+84;
+  useEffect(()=>{const layer=layers.find(l=>'EL-'+l.id===selectedElementId);if(layer)setSelected(layer.key);},[selectedElementId]);
+  useEffect(()=>{
+    const svg=svgRef.current;if(!svg)return;
+    const wheel=(e:WheelEvent)=>{
+      const matrix=svg.getScreenCTM();if(!matrix)return;
+      e.preventDefault();
+      const next=Math.max(.65,Math.min(4,zoom*Math.exp(-e.deltaY*.0015)));
+      if(next===zoom)return;
+      const point=new DOMPoint(e.clientX,e.clientY).matrixTransform(matrix.inverse());
+      const oldX=(w-w/zoom)/2-pan.x,oldY=(h-h/zoom)/2-pan.y;
+      const fracX=(point.x-oldX)/(w/zoom),fracY=(point.y-oldY)/(h/zoom);
+      setPan({x:(w-w/next)/2-point.x+fracX*w/next,y:(h-h/next)/2-point.y+fracY*h/next});setZoom(next);
+    };
+    svg.addEventListener('wheel',wheel,{passive:false});return()=>svg.removeEventListener('wheel',wheel);
+  },[zoom,pan.x,pan.y,w,h]);
+  function path(g?:Geometry):string {
+    if (!g) return '';
+    const line=(ring:unknown,close:boolean)=>Array.isArray(ring)&&ring.every(validPoint)&&ring.length>=(close?3:2)?ring.map((p,i)=>(i?'L':'M')+X(p[0])+','+Y(p[1])).join(' ')+(close?' Z':''):'';
+    const c=g.coordinates;
+    if (g.type==='Polygon' && Array.isArray(c)) return c.map(r=>line(r,true)).join(' ');
+    if (g.type==='MultiPolygon' && Array.isArray(c)) return c.flatMap(p=>Array.isArray(p)?p.map(r=>line(r,true)):[]).join(' ');
+    if (g.type==='LineString') return line(c,false);
+    if (g.type==='MultiLineString' && Array.isArray(c)) return c.map(r=>line(r,false)).join(' ');
+    return '';
   }
-  const ring = (pb as { coordinates?: number[][][] } | undefined)?.coordinates?.[0];
-  if (ring && ring.length >= 3) {
-    const xs = ring.map(p => p[0]);
-    const ys = ring.map(p => p[1]);
-    return { minX: Math.min(...xs), maxX: Math.max(...xs), minY: Math.min(...ys) - 10, maxY: Math.max(...ys) + 3 };
-  }
-  return { minX: 0, maxX: 60, minY: -10, maxY: 48 };
-}
-
-function makeCoordHelpers(ext: { minX: number; maxX: number; minY: number; maxY: number }) {
-  const toSvgX = (mx: number) => PAD_X + (mx - ext.minX) * SCALE;
-  const toSvgY = (my: number) => 24 + (ext.maxY - my) * SCALE;
-  const bboxRect = (bbox: number[]) => {
-    const [x1, y1, x2, y2] = bbox;
-    return { x: toSvgX(x1), y: toSvgY(y2), width: (x2 - x1) * SCALE, height: (y2 - y1) * SCALE };
-  };
-  const ringPoints = (geom: { coordinates?: number[][][] } | undefined): string | null => {
-    const ring = geom?.coordinates?.[0];
-    if (!ring || ring.length < 3) return null;
-    return ring.map(p => `${toSvgX(p[0]).toFixed(1)},${toSvgY(p[1]).toFixed(1)}`).join(' ');
-  };
-  return {
-    toSvgX,
-    toSvgY,
-    bboxRect,
-    ringPoints,
-    svgW: PAD_X * 2 + Math.max(ext.maxX - ext.minX, 20) * SCALE,
-    svgH: 48 + Math.max(ext.maxY - ext.minY, 20) * SCALE,
-  };
-}
-
-export function SiteCanvas({
-  siteGeometry,
-  baselineDrivewayBbox,
-  candidateDriveway,
-  undeclaredDriveway = false,
-  draggable = false,
-  onDrivewayCenterChange,
-  onSelectElement,
-}: Props) {
-  const [zoom, setZoom] = useState(1);
-  const [layers, setLayers] = useState({
-    pavement: true,
-    accessibility: true,
-    crossing: true,
-    water: true,
-    electrical: true,
-    emergency: true,
-    baselineGhost: true,
-  });
-  const [dragging, setDragging] = useState(false);
-
-  const toggle = (k: keyof typeof layers) => setLayers(prev => ({ ...prev, [k]: !prev[k] }));
-  const ext = extractPlotExtent(siteGeometry);
-  const { toSvgX, toSvgY, bboxRect, ringPoints, svgW, svgH } = makeCoordHelpers(ext);
-
-  const dvBbox = siteGeometry.driveway?.bbox || [6, -2, 12, 14];
-  const dvRect = bboxRect(dvBbox);
-  const dvPoly = ringPoints(siteGeometry.driveway as { coordinates?: number[][][] } | undefined);
-  const plotPoly = ringPoints(siteGeometry.plot_boundary as { coordinates?: number[][][] } | undefined);
-  const roadRect = bboxRect(siteGeometry.public_road_frontage?.bbox || [ext.minX, ext.minY, ext.maxX, ext.minY + 10]);
-  const plotRect = bboxRect(siteGeometry.plot_boundary?.bbox || [ext.minX, ext.minY + 10, ext.maxX, ext.maxY - 3]);
-  const bldgRect = bboxRect(siteGeometry.building_footprint?.bbox || [12, 10, 48, 38]);
-  const pavRect = bboxRect(siteGeometry.public_pavement?.bbox || [ext.minX, ext.minY + 10, ext.maxX, ext.minY + 13.5]);
-  const branchRect = bboxRect(siteGeometry.accessible_route_branch?.bbox || [24.9, 1.75, 27.1, 10]);
-  const crossRect = bboxRect(siteGeometry.pedestrian_crossing?.bbox || [28, -10, 33, 0]);
-  const waterRect = bboxRect(siteGeometry.water_corridor?.bbox || [34, -8, 39, 12]);
-  const elecRect = bboxRect(siteGeometry.electrical_corridor?.bbox || [46, -8, 50, 12]);
-  const emgRect = bboxRect(siteGeometry.emergency_corridor?.bbox || [51, 0, 58, 42]);
-
-  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (!dragging || !onDrivewayCenterChange) return;
-    const svg = e.currentTarget;
-    const pt = svg.createSVGPoint();
-    pt.x = e.clientX;
-    pt.y = e.clientY;
-    const ctm = svg.getScreenCTM();
-    if (!ctm) return;
-    const local = pt.matrixTransform(ctm.inverse());
-    const metresX = ext.minX + (local.x - PAD_X) / SCALE;
-    onDrivewayCenterChange(Math.max(ext.minX + 4, Math.min(ext.maxX - 4, Math.round(metresX * 2) / 2)));
-  };
-
-  const candRect = candidateDriveway
-    ? bboxRect([
-        candidateDriveway.center_x_m - candidateDriveway.width_m / 2,
-        -2,
-        candidateDriveway.center_x_m + candidateDriveway.width_m / 2,
-        14,
-      ])
-    : null;
-
-  return (
-    <div className="pl-canvas-box">
-      <div className="pl-canvas-toolbar">
-        <button className={`pl-layer-chip ${layers.pavement ? 'on' : ''}`} onClick={() => toggle('pavement')}>
-          <span className="pl-swatch" style={{ background: '#8fb3a5' }} /> Pavement
-        </button>
-        <button className={`pl-layer-chip ${layers.accessibility ? 'on' : ''}`} onClick={() => toggle('accessibility')}>
-          <span className="pl-swatch" style={{ background: '#0d6e5b' }} /> Accessible route
-        </button>
-        <button className={`pl-layer-chip ${layers.crossing ? 'on' : ''}`} onClick={() => toggle('crossing')}>
-          <span className="pl-swatch" style={{ background: '#334155' }} /> Crossing
-        </button>
-        <button className={`pl-layer-chip ${layers.water ? 'on' : ''}`} onClick={() => toggle('water')}>
-          <span className="pl-swatch" style={{ background: '#2563eb' }} /> Water DN300
-        </button>
-        <button className={`pl-layer-chip ${layers.electrical ? 'on' : ''}`} onClick={() => toggle('electrical')}>
-          <span className="pl-swatch" style={{ background: '#d97706' }} /> 11kV Elec
-        </button>
-        <button className={`pl-layer-chip ${layers.emergency ? 'on' : ''}`} onClick={() => toggle('emergency')}>
-          <span className="pl-swatch" style={{ background: '#c23333' }} /> Emergency
-        </button>
-        {baselineDrivewayBbox && (
-          <button className={`pl-layer-chip ${layers.baselineGhost ? 'on' : ''}`} onClick={() => toggle('baselineGhost')}>
-            <span className="pl-swatch" style={{ background: '#c23333', opacity: 0.45 }} /> Removed Rev 06
-          </button>
-        )}
-        <div style={{ marginLeft: 'auto', display: 'flex', gap: 4 }}>
-          <button className="pl-btn sm" aria-label="Zoom out" onClick={() => setZoom(z => Math.max(0.75, +(z - 0.15).toFixed(2)))}><ZoomOut size={13} /></button>
-          <button className="pl-btn sm" aria-label="Reset zoom" onClick={() => setZoom(1)}><RotateCcw size={13} /></button>
-          <button className="pl-btn sm" aria-label="Zoom in" onClick={() => setZoom(z => Math.min(1.6, +(z + 0.15).toFixed(2)))}><ZoomIn size={13} /></button>
-        </div>
-      </div>
-
-      <div style={{ overflow: 'auto', maxHeight: 540, background: '#fafcfb', padding: 8 }}>
-        <svg
-          viewBox={`0 0 ${svgW} ${svgH}`}
-          style={{ width: `${zoom * 100}%`, minWidth: 680, display: 'block', userSelect: 'none' }}
-          onPointerMove={handlePointerMove}
-          onPointerUp={() => setDragging(false)}
-          onPointerLeave={() => setDragging(false)}
-        >
-          <defs>
-            <pattern id="hatchRed" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-              <line x1="0" y1="0" x2="0" y2="8" stroke="#c23333" strokeWidth="1.4" strokeOpacity="0.45" />
-            </pattern>
-            <pattern id="hatchBlue" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)">
-              <line x1="0" y1="0" x2="0" y2="8" stroke="#2563eb" strokeWidth="1.2" strokeOpacity="0.35" />
-            </pattern>
-            <pattern id="hatchPurple" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-              <line x1="0" y1="0" x2="0" y2="7" stroke="#6b38b3" strokeWidth="1.5" strokeOpacity="0.4" />
-            </pattern>
-          </defs>
-
-          {/* Background grid lines every 10m */}
-          {Array.from({ length: 7 }, (_, i) => i * 10).map(mx => (
-            <g key={`gx-${mx}`}>
-              <line x1={toSvgX(mx)} y1={toSvgY(45)} x2={toSvgX(mx)} y2={toSvgY(-10)} stroke="#e6eceb" strokeWidth="1" />
-              <text x={toSvgX(mx)} y={toSvgY(-10) + 14} textAnchor="middle" fontSize="9.5" fill="#6d7e85">{mx}m</text>
-            </g>
-          ))}
-
-          {/* Public road frontage */}
-          <rect {...roadRect} fill="#e5eaec" stroke="#98a8ae" strokeWidth="1" />
-          <text x={toSvgX(3)} y={toSvgY(-5.5)} fontSize="10" fill="#4f6068" fontWeight="600">PUBLIC ROAD FRONTAGE (SYNTHETIC)</text>
-
-          {/* Pedestrian crossing */}
-          {layers.crossing && (
-            <g style={{ cursor: 'pointer' }} onClick={() => onSelectElement?.('EL-CROSSING')}>
-              <rect {...crossRect} fill="#f8fafc" stroke="#334155" strokeWidth="1.2" />
-              {[0.5, 1.4, 2.3, 3.2, 4.1].map((off, idx) => (
-                <rect key={idx} x={toSvgX((siteGeometry.pedestrian_crossing.bbox?.[0] ?? 28) + off)} y={toSvgY(-0.8)} width={0.5 * SCALE} height={8.4 * SCALE} fill="#334155" />
-              ))}
-              <text x={toSvgX(30.5)} y={toSvgY(-10.8) + 14} textAnchor="middle" fontSize="8.5" fill="#1e293b" fontWeight="700">CROSSING</text>
-            </g>
-          )}
-
-          {/* Pavement */}
-          {layers.pavement && (
-            <rect {...pavRect} fill="#e8f1ee" stroke="#8fb3a5" strokeWidth="1" />
-          )}
-
-          {/* Water corridor */}
-          {layers.water && (
-            <g style={{ cursor: 'pointer' }} onClick={() => onSelectElement?.('EL-WATER')}>
-              <rect {...waterRect} fill="url(#hatchBlue)" stroke="#2563eb" strokeWidth="1.5" strokeDasharray="5,3" />
-              <text x={waterRect.x + waterRect.width / 2} y={waterRect.y + 16} textAnchor="middle" fontSize="8.5" fill="#1d4ed8" fontWeight="700">WATER</text>
-              <text x={waterRect.x + waterRect.width / 2} y={waterRect.y + 27} textAnchor="middle" fontSize="8" fill="#1d4ed8">DN300</text>
-            </g>
-          )}
-
-          {/* Electrical corridor */}
-          {layers.electrical && (
-            <g style={{ cursor: 'pointer' }} onClick={() => onSelectElement?.('EL-ELEC')}>
-              <rect {...elecRect} fill="#fef3c7" fillOpacity="0.72" stroke="#d97706" strokeWidth="1.5" strokeDasharray="5,3" />
-              <text x={elecRect.x + elecRect.width / 2} y={elecRect.y + 16} textAnchor="middle" fontSize="8.5" fill="#b45309" fontWeight="700">11kV</text>
-              <text x={elecRect.x + elecRect.width / 2} y={elecRect.y + 27} textAnchor="middle" fontSize="8" fill="#b45309">ELEC</text>
-            </g>
-          )}
-
-          {/* Emergency corridor */}
-          {layers.emergency && (
-            <g style={{ cursor: 'pointer' }} onClick={() => onSelectElement?.('EL-EMERGENCY')}>
-              <rect {...emgRect} fill="url(#hatchRed)" stroke="#c23333" strokeWidth="1.5" />
-              <text x={emgRect.x + emgRect.width / 2} y={emgRect.y + emgRect.height / 2} textAnchor="middle" fontSize="9.5" fill="#991b1b" fontWeight="700" transform={`rotate(-90 ${emgRect.x + emgRect.width / 2} ${emgRect.y + emgRect.height / 2})`}>EMERGENCY CORRIDOR (7.0m)</text>
-            </g>
-          )}
-
-          {/* Plot boundary */}
-          {plotPoly ? (
-            <polygon points={plotPoly} fill="none" stroke="#132229" strokeWidth="2.2" />
-          ) : (
-            <rect {...plotRect} fill="none" stroke="#132229" strokeWidth="2.2" />
-          )}
-          <text x={plotRect.x + 8} y={plotRect.y + 16} fontSize="10" fill="#132229" fontWeight="700">
-            PLOT BOUNDARY · {(ext.maxX - ext.minX).toFixed(0)} m × {(ext.maxY - ext.minY - 13).toFixed(0)} m (SYNTHETIC)
-          </text>
-
-          {/* Building footprint */}
-          <g style={{ cursor: 'pointer' }} onClick={() => onSelectElement?.('EL-BUILDING')}>
-            <rect {...bldgRect} fill="#e6edf0" stroke="#1f3a47" strokeWidth="1.6" />
-            <text x={bldgRect.x + bldgRect.width / 2} y={bldgRect.y + bldgRect.height / 2 - 6} textAnchor="middle" fontSize="14" fill="#132229" fontWeight="700">PROPOSED BUILDING · G+12</text>
-            <text x={bldgRect.x + bldgRect.width / 2} y={bldgRect.y + bldgRect.height / 2 + 13} textAnchor="middle" fontSize="10.5" fill="#4f646e">2 Basement Levels · 120 Parking Spaces</text>
-          </g>
-
-          {/* Accessible route */}
-          {layers.accessibility && (
-            <g style={{ cursor: 'pointer' }} onClick={() => onSelectElement?.('EL-ACC-BRANCH')}>
-              <line x1={toSvgX(0)} y1={toSvgY(1.75)} x2={toSvgX(60)} y2={toSvgY(1.75)} stroke="#0d6e5b" strokeWidth="4" />
-              <rect {...branchRect} fill="#b8e6da" fillOpacity="0.85" stroke="#0d6e5b" strokeWidth="1.6" />
-              <circle cx={toSvgX(26)} cy={toSvgY(10)} r="5.5" fill="#0d6e5b" />
-              <text x={toSvgX(26)} y={toSvgY(11.3)} textAnchor="middle" fontSize="8.5" fill="#0d6e5b" fontWeight="700">PED. ENTRANCE</text>
-            </g>
-          )}
-
-          {/* Baseline removed ghost */}
-          {baselineDrivewayBbox && layers.baselineGhost && Math.abs(baselineDrivewayBbox[0] - dvBbox[0]) > 0.2 && (
-            <g>
-              <rect {...bboxRect(baselineDrivewayBbox)} fill="rgba(194,51,51,0.10)" stroke="#c23333" strokeWidth="1.8" strokeDasharray="6,4" />
-              <text x={bboxRect(baselineDrivewayBbox).x + bboxRect(baselineDrivewayBbox).width / 2} y={bboxRect(baselineDrivewayBbox).y + 20} textAnchor="middle" fontSize="8.5" fill="#c23333" fontWeight="700">REMOVED</text>
-              <text x={bboxRect(baselineDrivewayBbox).x + bboxRect(baselineDrivewayBbox).width / 2} y={bboxRect(baselineDrivewayBbox).y + 32} textAnchor="middle" fontSize="8" fill="#c23333">REV-06</text>
-            </g>
-          )}
-
-          {/* Active Driveway */}
-          <g
-            style={{ cursor: draggable ? 'ew-resize' : 'pointer' }}
-            onPointerDown={() => { if (draggable) setDragging(true); }}
-            onClick={() => onSelectElement?.('EL-DRIVEWAY')}
-          >
-            {dvPoly ? (
-              <polygon
-                points={dvPoly}
-                fill={undeclaredDriveway ? 'url(#hatchPurple)' : 'rgba(13,110,91,0.22)'}
-                stroke={undeclaredDriveway ? '#6b38b3' : '#0d6e5b'}
-                strokeWidth="2.4"
-              />
-            ) : (
-              <rect
-                {...dvRect}
-                fill={undeclaredDriveway ? 'url(#hatchPurple)' : 'rgba(13,110,91,0.22)'}
-                stroke={undeclaredDriveway ? '#6b38b3' : '#0d6e5b'}
-                strokeWidth="2.4"
-              />
-            )}
-            <text x={dvRect.x + dvRect.width / 2} y={dvRect.y + dvRect.height / 2 - 4} textAnchor="middle" fontSize="9.5" fill={undeclaredDriveway ? '#4c1d95' : '#0a4d3f'} fontWeight="800">
-              {undeclaredDriveway ? 'UNDECLARED' : 'DRIVEWAY'}
-            </text>
-            <text x={dvRect.x + dvRect.width / 2} y={dvRect.y + dvRect.height / 2 + 9} textAnchor="middle" fontSize="8.5" fill={undeclaredDriveway ? '#4c1d95' : '#0a4d3f'} fontWeight="700">
-              x={(siteGeometry.driveway.center_x_m ?? 9).toFixed(1)}m
-            </text>
-          </g>
-
-          {/* Optional Candidate Overlay */}
-          {candRect && candidateDriveway && (
-            <g>
-              <rect
-                {...candRect}
-                fill={candidateDriveway.feasible ? 'rgba(20,122,82,0.22)' : 'rgba(194,51,51,0.18)'}
-                stroke={candidateDriveway.feasible ? '#147a52' : '#c23333'}
-                strokeWidth="2.6"
-                strokeDasharray="6,3"
-              />
-              <text x={candRect.x + candRect.width / 2} y={candRect.y - 6} textAnchor="middle" fontSize="9.5" fill={candidateDriveway.feasible ? '#147a52' : '#c23333'} fontWeight="800">
-                {candidateDriveway.label}
-              </text>
-            </g>
-          )}
-        </svg>
-      </div>
+  const getG=(key:keyof SiteGeometry)=>{const g=active[key];return typeof g==='object'?g:undefined;};
+  const dv=siteGeometry.driveway, cur=drivewayDimensions(dv), prev=drivewayDimensions(old);
+  const delta=cur&&prev?cur.center-prev.center:null;
+  const plot=geometryBounds(active.plot_boundary);
+  const absent=layers.filter(l=>{const g=getG(l.key);return !geometryBounds(g)||!(g?.type==='Point'||path(g));});
+  const visible=(key:string)=>!hidden.includes(key);
+  const select=(key:string,id:string)=>{setSelected(key);onSelectElement?.('EL-'+id);};
+  return <section className="pl-canvas-box drawing-board">
+    <div className="drawing-heading"><div><strong>Site plan</strong><span> · {isMetres ? "Geometry in metres" : "Coordinates in " + unitLabel}</span></div><div className="drawing-mode">
+      {baselineGeometry&&(['overlay','current','baseline'] as const).map(m=><button key={m} className={mode===m?'active':''} onClick={()=>setMode(m)}>{m==='overlay'?'Compare':m==='current'?'Current':'Baseline'}</button>)}
+    </div></div>
+    <div className="drawing-stage">
+      {!bounds.length?<div className="drawing-empty">No renderable geometry supplied. Import calibrated site geometry to continue.</div>:
+      <svg ref={svgRef} tabIndex={0} onKeyDown={e=>{if(e.key==='+'||e.key==='='){e.preventDefault();setZoom(z=>Math.min(4,z+.25));}else if(e.key==='-'){e.preventDefault();setZoom(z=>Math.max(.65,z-.25));}else if(e.key==='0'){setZoom(1);setPan({x:0,y:0});}}} viewBox={`${(w-w/zoom)/2-pan.x} ${(h-h/zoom)/2-pan.y} ${w/zoom} ${h/zoom}`} aria-label="Interactive site geometry drawing" role="img"
+        onPointerDown={e=>{if(e.target===e.currentTarget){e.currentTarget.setPointerCapture(e.pointerId);setDrag({x:e.clientX,y:e.clientY,px:pan.x,py:pan.y,driveway:false});}}}
+        onPointerMove={e=>{if(!drag)return;const matrix=e.currentTarget.getScreenCTM();if(!matrix)return; if(drag.driveway){const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(matrix.inverse()); const x=extent[0]+(p.x-50)/scale;onDrivewayCenterChange?.(Math.round(x*10)/10);}else setPan({x:drag.px+(e.clientX-drag.x)/matrix.a,y:drag.py+(e.clientY-drag.y)/matrix.d});}}
+        onPointerUp={()=>setDrag(null)} onPointerCancel={()=>setDrag(null)}>
+        <defs><pattern id={clipId+'grid'} width={scale*5} height={scale*5} patternUnits="userSpaceOnUse"><path d={`M ${scale*5} 0 L 0 0 0 ${scale*5}`} stroke="#d8ddd9" strokeWidth=".55" fill="none"/></pattern>
+        <pattern id={clipId+'hatch'} width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="7" height="7" fill="#f5c9c2"/><path d="M0 0V7" stroke="#b94738" strokeWidth="2"/></pattern>
+        <clipPath id={clipId+'dv'}><path d={path(dv)} fillRule="evenodd"/></clipPath></defs>
+        <rect x="0" y="0" width={w} height={h} fill={`url(#${clipId}grid)`} pointerEvents="none"/>
+        {layers.map(l=>{const g=getG(l.key); const b=geometryBounds(g); if(!g||!b||!visible(l.key))return null;const d=path(g);return <g key={l.key} onClick={()=>select(l.key,l.id)} style={{cursor:'pointer'}} onPointerDown={e=>{if(draggable&&l.key==='driveway'&&mode!=='baseline'){const svg=e.currentTarget.ownerSVGElement;svg?.setPointerCapture(e.pointerId);setDrag({x:e.clientX,y:e.clientY,px:0,py:0,driveway:true});}}}>
+          {g.type==='Point'&&validPoint(g.coordinates)?<circle cx={X(g.coordinates[0])} cy={Y(g.coordinates[1])} r="5" fill={l.color}/>:d&&<path d={d} fill={g.type.includes('Line')?'none':l.fill} fillOpacity={l.key==='driveway'?.72:.76} fillRule="evenodd" stroke={l.color} strokeWidth={selected===l.key?2.5:1.4} strokeDasharray={l.key==='plot_boundary'?'7 4':undefined} strokeLinejoin="round"/>}
+          {['building_footprint','emergency_corridor','accessible_route_branch'].includes(l.key)&&<text x={X((b[0]+b[2])/2)} y={Y((b[1]+b[3])/2)} className="drawing-label" textAnchor="middle" pointerEvents="none">{l.label}</text>}
+        </g>})}
+        {mode==="overlay"&&baselineGeometry&&layers.filter(l=>l.key!=="driveway"&&visible(l.key)).map(l=>{const before=baselineGeometry[l.key];const now=siteGeometry[l.key];return typeof before==="object"&&geometryBounds(before)&&JSON.stringify(before.coordinates)!==JSON.stringify(typeof now==="object"?now.coordinates:null)?<path key={"old-"+l.key} d={path(before)} stroke="#65737e" strokeWidth="1.8" strokeDasharray="6 4" fill="none" pointerEvents="none"/>:null;})}
+        {mode==='overlay'&&old&&visible('driveway')&&delta!==null&&Math.abs(delta)>0.0001&&<><path d={path(old)} stroke="#65737e" strokeWidth="2" strokeDasharray="7 4" fill="#aab5c1" fillOpacity=".3"/><text x={X(prev!.center)} y={Y(geometryBounds(old)![3])-9} textAnchor="middle" className="drawing-label drawing-baseline">Baseline</text></>}
+        {mode!=='baseline'&&visible('driveway')&&['water_corridor','pedestrian_crossing','electrical_corridor'].filter(visible).map(k=><path key={k} d={path(getG(k as keyof SiteGeometry))} clipPath={`url(#${clipId}dv)`} fill={`url(#${clipId}hatch)`} pointerEvents="none"/>)}
+        {mode==='overlay'&&cur&&prev&&delta!==null&&Math.abs(delta)>.0001&&visible('driveway')&&<g pointerEvents="none"><path d={`M${X(prev.center)},${Y(extent[1])-10} H${X(cur.center)}`} stroke="#6650a1" strokeDasharray="4 3" strokeWidth="2"/><text x={X((prev.center+cur.center)/2)} y={Y(extent[1])-17} textAnchor="middle" className="drawing-label">Δ {Math.abs(delta).toFixed(1)} {isMetres ? "m" : unitLabel} (X)</text></g>}
+        {candidateDriveway?.geometry&&mode!=='baseline'&&<g><path d={path(candidateDriveway.geometry)} stroke={candidateDriveway.feasible?'#147a52':'#b4640b'} strokeWidth="3" strokeDasharray="7 3" fill={candidateDriveway.feasible?'#82c8a3':'#f3d39c'} fillOpacity=".75"/>{geometryBounds(candidateDriveway.geometry)&&<text x={X(candidateDriveway.center_x_m)} y={Y(geometryBounds(candidateDriveway.geometry)![3])-10} textAnchor="middle" className="drawing-label drawing-candidate">Candidate</text>}</g>}
+        {requestedPosition&&mode!=='baseline'&&plot&&<g pointerEvents="none"><path d={`M${X(requestedPosition.center)},${Y(plot[1])-30} V${Y(plot[1])+30}`} stroke="#b4640b" strokeWidth="2" strokeDasharray="3 3"/><path d={`M${X(requestedPosition.center-requestedPosition.width/2)},${Y(plot[1])+31} H${X(requestedPosition.center+requestedPosition.width/2)}`} stroke="#b4640b" strokeWidth="3"/><text x={X(requestedPosition.center)} y={Y(plot[1])+45} textAnchor="middle" className="drawing-label">Requested X · not evaluated</text></g>}
+        {plot&&<text x={X(plot[0])} y={Y(plot[3])-15} className="drawing-label" textAnchor="start">PLOT BOUNDARY · {+(plot[2]-plot[0]).toFixed(2)} {isMetres ? "m" : unitLabel} × {+(plot[3]-plot[1]).toFixed(2)} {isMetres ? "m" : unitLabel}</text>}
+        <g transform={`translate(${w-35} 22)`}><text textAnchor="middle" className="drawing-label">+Y</text><path d="M0 8V27 M-4 13L0 8L4 13" stroke="#45525a" fill="none"/></g>
+      </svg>}
+      <div className="drawing-zoom"><button aria-label="Zoom out" onClick={()=>setZoom(z=>Math.max(.65,z-.25))}><ZoomOut size={16}/></button><span>{Math.round(zoom*100)}%</span><button aria-label="Zoom in" onClick={()=>setZoom(z=>Math.min(4,z+.25))}><ZoomIn size={16}/></button><button aria-label="Fit to drawing" onClick={()=>{setZoom(1);setPan({x:0,y:0})}}><Maximize2 size={15}/></button></div>
     </div>
-  );
+    <div className="drawing-footer">{undeclaredDriveway&&<span className="pl-badge purple">UNDECLARED</span>}<span>{mode==='baseline'?'Historical geometry':candidateDriveway?'Scenario preview · professional review required':'2D supplied geometry · subsurface clearance unverified'}</span><details><summary><Layers size={13}/> Layers ({layers.length-hidden.length})</summary><div className="drawing-layers">{layers.map(l=><label key={l.key}><input type="checkbox" checked={visible(l.key)} onChange={()=>setHidden(h=>h.includes(l.key)?h.filter(x=>x!==l.key):[...h,l.key])}/><i style={{background:l.color}}/>{l.label}{absent.includes(l)&&' (missing)'}</label>)}</div></details></div>
+    <div className="drawing-key">{[...(baselineGeometry&&mode==="overlay"?[["#65737e","Baseline"]]:[]),["#6052aa",mode==="baseline"?"Historical driveway":"Current driveway"],["#2580bd","Water"],["#13775e","Pedestrian / accessible"],["#b88832","Electrical"],["#b94738","2D overlap"],...(candidateDriveway?[["#147a52","Candidate"]]:[])].map(([color,label])=><span key={label}><i style={{background:color}}/>{label}</span>)}</div>
+    {absent.length>0&&<div className="drawing-missing">Missing or invalid: {absent.map(l=>l.label).join(', ')}. No substitute geometry shown.</div>}
+  </section>;
 }

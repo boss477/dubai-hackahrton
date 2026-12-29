@@ -12,17 +12,17 @@ export function ProjectMemoryView({ projectId, memory, regulatory }: Props) {
   const [queryResult, setQueryResult] = useState<any>(null);
 
   const runQuery = async (queryType: string, targetId = 'EL-DRIVEWAY') => {
-    const res = await api(`/api/v2/projects/${projectId}/memory/query?query_type=${queryType}&target_id=${targetId}`);
-    setQueryResult(res);
+    try { const res = await api(`/api/v2/projects/${projectId}/memory/query?query_type=${queryType}&target_id=${targetId}`);
+    setQueryResult(res); }catch(e){setQueryResult({error:String(e)})}
   };
 
   return (
     <div>
       <div className="pl-page-header">
         <div>
-          <div className="pl-eyebrow">Persistent Version-Aware Project Memory</div>
-          <h1>Dependency Graph, Decisions & Regulatory Registry</h1>
-          <p>Backed by NetworkX + SQLite with edge provenance. Historical decisions are preserved across all revisions; undocumented rationales are reported honestly.</p>
+
+          <h1>Linked evidence</h1>
+          <p>Historical decisions are preserved across all revisions; undocumented rationales are reported honestly.</p>
         </div>
         {memory && (
           <div style={{ display: 'flex', gap: 10 }}>
@@ -41,11 +41,11 @@ export function ProjectMemoryView({ projectId, memory, regulatory }: Props) {
           <button className="pl-btn sm" onClick={() => runQuery('documents_referencing', 'EL-DRIVEWAY')}>Documents referencing driveway</button>
           <button className="pl-btn sm" onClick={() => runQuery('decisions_depending_on', 'EL-DRIVEWAY')}>Decisions depending on driveway</button>
           <button className="pl-btn sm" onClick={() => runQuery('superseded_documents')}>Superseded documents</button>
-          <button className="pl-btn sm" onClick={() => runQuery('decision_rationale', 'DEC-ACCESS-06')}>Why DEC-ACCESS-06?</button>
-          <button className="pl-btn sm" onClick={() => runQuery('decision_rationale', 'DEC-ELEC-06')}>Why DEC-ELEC-06? (undocumented)</button>
+
+
         </div>
         {queryResult && (
-          <pre style={{ background: '#0e1c24', color: '#cfe8e1', padding: 12, borderRadius: 6, fontSize: 11.5, overflow: 'auto', maxHeight: 240, margin: 0 }}>
+          <pre style={{ background: '#0e1c24', color: '#cfe8e1', padding: 12, borderRadius: 6, fontSize: 14, overflow: 'auto', maxHeight: 240, margin: 0 }}>
             {JSON.stringify(queryResult, null, 2)}
           </pre>
         )}
@@ -84,15 +84,15 @@ export function ProjectMemoryView({ projectId, memory, regulatory }: Props) {
               {regulatory?.references?.map(r => (
                 <tr key={r.id}>
                   <td><strong>{r.issuing_org}</strong></td>
-                  <td>{r.title}<div className="pl-muted" style={{ fontSize: 11 }}>{r.relevant_section}</div></td>
-                  <td style={{ fontSize: 12 }}>{r.scope_of_applicability}</td>
+                  <td>{r.title}<div className="pl-muted" style={{ fontSize: 14 }}>{r.relevant_section}</div></td>
+                  <td style={{ fontSize: 14 }}>{r.scope_of_applicability}</td>
                   <td><a href={r.official_url} target="_blank" rel="noreferrer" className="pl-btn sm">Portal <ExternalLink size={11} /></a></td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
-        {regulatory?.note && <p className="pl-muted" style={{ fontSize: 11.5, marginTop: 10 }}>{regulatory.note}</p>}
+        {regulatory?.note && <p className="pl-muted" style={{ fontSize: 14, marginTop: 10 }}>{regulatory.note}</p>}
       </div>
     </div>
   );

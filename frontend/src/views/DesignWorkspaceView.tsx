@@ -1,18 +1,24 @@
+import {Comparison} from '../Comparison'
 import { useEffect, useState } from 'react';
 import { Bot, Eye, Layers, AlertTriangle, CheckCircle2, LoaderCircle, Upload, Download } from 'lucide-react';
 import type { V2Workspace, ChangesResponse, AgentRun } from '../types';
-import { SiteCanvas } from '../components/SiteCanvas';
+import { SiteCanvas, drivewayDimensions } from '../components/SiteCanvas';
 import { api, jsonPost } from '../api';
+import { InvestigationProgress, type InvestigationJob } from '../features/InvestigationProgress';
 
 interface Props {
   workspace: V2Workspace;
   changes: ChangesResponse | null;
   agentRuns: AgentRun[];
   busy: boolean;
+  job?: InvestigationJob | null;
+  onCancelJob?: () => void;
   onActivateRevision: (revId: string) => void;
+  onRefresh:()=>void;
+  modelOptions?: React.ReactNode;
   onRunAgent: (goal?: string, executionMode?: string, provider?: string) => void;
   onResumeAgent?: (runId: string) => void;
-  onOpenDoc: (docId: string, title?: string) => void;
+  onOpenDoc: (docId: string, title?: string,page?:number) => void;
   onUploadRevision: (payload: { revision_code: string; stated_description: string; save_as_draft?: boolean; site_geometry: Record<string, any> }) => void;
   onPromoteDraft?: (
     revId: string,
@@ -30,13 +36,31 @@ interface Props {
 }
 
 export function DesignWorkspaceView({
-  workspace, changes, agentRuns, busy, onActivateRevision, onRunAgent, onResumeAgent, onOpenDoc, onUploadRevision, onPromoteDraft, onDiscardDraft,
+  workspace, changes, agentRuns, busy, job, onCancelJob, onRefresh, onActivateRevision, modelOptions, onRunAgent, onResumeAgent, onOpenDoc, onUploadRevision, onPromoteDraft, onDiscardDraft,
 }: Props) {
   const [viewMode, setViewMode] = useState<'canvas' | 'overlay' | 'sidebyside'>('canvas');
+  const [inspectorWidth, resizeInspector] = useState(29);
+  const [focusDrawing, setFocusDrawing] = useState(false);
   const [changeFilter, setChangeFilter] = useState<'all' | 'undeclared' | 'declared'>('all');
   const [selectedEl, setSelectedEl] = useState<string>('EL-DRIVEWAY');
-  const [showImport, setShowImport] = useState<boolean>(!workspace.active_revision || !workspace.project.is_demo);
-  const [revCode, setRevCode] = useState<string>(workspace.revisions.length === 0 ? 'R01' : 'R02');
+  const [showImport, setShowImport] = useState<boolean>(!workspace.active_revision);
+  const usedCodes = new Set([...workspace.revisions, ...(workspace.draft_revisions || [])].map(r => r.revision_code.trim().toUpperCase()));
+  function nextCode() {
+    let n = 1;
+    for (const code of usedCodes) {
+      if (/^R[0-9]{1,10}$/.test(code)) n = Math.max(n, Number(code.slice(1)) + 1);
+    }
+    return 'R' + String(n).padStart(2, '0');
+  }
+  const [revCode, setRevCode] = useState(nextCode);
+  const duplicate = usedCodes.has(revCode.trim().toUpperCase());
+  const invalidCode = duplicate || !revCode.trim() || revCode.trim().length > 24;
+  useEffect(() => {
+    if (usedCodes.has(revCode.trim().toUpperCase())) {
+      setRevCode(nextCode());
+      setRevNote('');
+    }
+  }, [JSON.stringify([...usedCodes])]);
   const [revNote, setRevNote] = useState<string>('');
   const [geomJson, setGeomJson] = useState<string>('');
   const [valMsg, setValMsg] = useState<string>('');
@@ -63,29 +87,80 @@ export function DesignWorkspaceView({
     }
   }
   const [agentGoal, setAgentGoal] = useState<string>('');
-  const [execMode, setExecMode] = useState<string>('offline_deterministic');
-  const authorizedProviders = workspace.ai_provider?.authorized_providers?.length
-    ? workspace.ai_provider.authorized_providers
-    : ['deterministic_fallback'];
-  const [providerChoice, setProviderChoice] = useState<string>(authorizedProviders[0] || 'deterministic_fallback');
 
-  const loadTemplate = async (kind: 'baseline' | 'revision') => {
+  const [importMode, setImportMode] = useState<'pdf' | 'json'>('pdf');
+  const [pageNumber,setPageNumber]=useState(1);
+  const [pdfFile, setPdfFile] = useState<File | null>(null);
+  const [pdfExtraction, setPdfExtraction] = useState<any | null>(null);
+  const [pdfRoleOverrides, setPdfRoleOverrides] = useState<Record<string, string>>({});
+  const [pdfScalePtPerM, setPdfScalePtPerM] = useState<string>('');
+  const [pdfPlotWidthM, setPdfPlotWidthM] = useState<string>('');
+  const [pdfObjSearch, setPdfObjSearch] = useState<string>('');
+  const [pdfObjFilter, setPdfObjFilter] = useState<'all' | 'mapped' | 'ambiguous' | 'unassigned'>('all');
+  const [pdfPreviewStale, setPdfPreviewStale] = useState<boolean>(false);
+  const [pdfBusy, setPdfBusy] = useState<boolean>(false);
+const [panel,setPanel]=useState('Changes');
+  const extractPdf = async () => {
+    if (!pdfFile) return;
+    setPdfBusy(true);
+    setValMsg('');
     try {
-      const tpl = await api<any>('/api/v2/templates/custom-project');
-      if (kind === 'baseline') {
-        setRevCode(tpl.revision_code || 'R01');
-        setRevNote(tpl.description || 'Baseline angled site template.');
-        setGeomJson(JSON.stringify(tpl.site_geometry, null, 2));
-      } else if (tpl.sample_revision) {
-        setRevCode(tpl.sample_revision.revision_code || 'R02');
-        setRevNote(tpl.sample_revision.stated_description || 'Sample revised geometry.');
-        setGeomJson(JSON.stringify(tpl.sample_revision.site_geometry, null, 2));
-      }
-      setValMsg('Loaded starter template JSON. Click Validate or Upload to proceed.');
-      setValOk(true);
+      const fd = new FormData();
+      fd.append('file', pdfFile);fd.append('page_number',String(pageNumber));
+      const calOvr: Record<string, any> = {};
+      if (pdfScalePtPerM.trim()) calOvr.pt_per_m = Number(pdfScalePtPerM.trim());
+      if (pdfPlotWidthM.trim()) calOvr.plot_width_m = Number(pdfPlotWidthM.trim());
+      if (Object.keys(calOvr).length > 0) fd.append('calibration_override_json', JSON.stringify(calOvr));
+      if (Object.keys(pdfRoleOverrides).length > 0) fd.append('role_overrides_json', JSON.stringify(pdfRoleOverrides));
+      const resp = await fetch(`/api/v2/projects/${workspace.project.id}/pdf/extract`, { method: 'POST', body: fd });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.detail || 'PDF extraction failed.');
+      setPdfExtraction(data);
+      setPdfPreviewStale(false);
+      if (!revCode.trim() && data.metadata?.revision_code && !usedCodes.has(data.metadata.revision_code.toUpperCase())) setRevCode(data.metadata.revision_code);
+      if (!revNote.trim() && data.metadata?.stated_description) setRevNote(data.metadata.stated_description);
+      setValOk(Boolean(data.calibration_confirmed && data.site_geometry));
+      setValMsg(
+        data.calibration_confirmed
+          ? `Extracted ${data.extracted_roles?.length || 0} element(s) via ${data.calibration?.calibration_method} (${data.input_mode}).`
+          : `Manual review required: ${(data.warnings || data.errors || ['uncalibrated']).join('; ')}`,
+      );
     } catch (e) {
-      setValMsg(e instanceof Error ? e.message : 'Unable to load template.');
       setValOk(false);
+      setValMsg(e instanceof Error ? e.message : 'PDF extraction failed.');
+    } finally {
+      setPdfBusy(false);
+    }
+  };
+
+  const commitPdf = async (asDraft = false) => {
+    if (!pdfExtraction?.upload_id) return;
+    setPdfBusy(true);
+    try {
+      const calOvr: Record<string, any> = {};
+      if (pdfScalePtPerM.trim()) calOvr.pt_per_m = Number(pdfScalePtPerM.trim());
+      if (pdfPlotWidthM.trim()) calOvr.plot_width_m = Number(pdfPlotWidthM.trim());
+      const res = await api<any>(`/api/v2/projects/${workspace.project.id}/pdf/commit-revision`, jsonPost({
+        upload_id: pdfExtraction.upload_id, page_number:pageNumber,
+        revision_code: revCode.trim() || 'R01',
+        stated_description: revNote.trim(),
+        drawing_id: pdfExtraction.metadata?.drawing_id || revCode.trim(),
+        save_as_draft: asDraft,
+        confirmed_by_engineer: Object.keys(pdfRoleOverrides).length > 0 || Object.keys(calOvr).length > 0,
+        calibration_override: Object.keys(calOvr).length > 0 ? calOvr : null,
+        role_overrides: Object.keys(pdfRoleOverrides).length > 0 ? pdfRoleOverrides : null,
+      }));
+      setValOk(true);
+      setValMsg(`Committed vector PDF revision ${res.revision_id} (${res.input_mode}). `);
+      setPdfExtraction(null);
+      setPdfFile(null);
+      setPdfRoleOverrides({});
+      if(asDraft)onRefresh();else onActivateRevision(res.revision_id);
+    } catch (e) {
+      setValOk(false);
+      setValMsg(e instanceof Error ? e.message : 'Commit failed.');
+    } finally {
+      setPdfBusy(false);
     }
   };
 
@@ -139,13 +214,13 @@ export function DesignWorkspaceView({
               <strong className="pl-mono">{d.id}</strong>{' '}
               <span className={`pl-badge ${lstate === 'validation_failed' ? 'err' : 'warn'}`}>{lstate}</span>
               {d.is_stale && <span className="pl-badge err" style={{ marginLeft: 4 }}>Stale Draft</span>}
-              <div className="pl-muted" style={{ fontSize: 11.5 }}>{d.stated_description || 'No description'}</div>
-              {d.is_stale && d.stale_reason && <div style={{ fontSize: 11, color: 'var(--red)', marginTop: 2 }}>{d.stale_reason}</div>}
-              {errs.length > 0 && <div style={{ fontSize: 11, color: 'var(--red)' }}>{errs.join('; ')}</div>}
+              <div className="pl-muted" style={{ fontSize: 14 }}>{d.stated_description || 'No description'}</div>
+              {d.is_stale && d.stale_reason && <div style={{ fontSize: 14, color: 'var(--red)', marginTop: 2 }}>{d.stale_reason}</div>}
+              {errs.length > 0 && <div style={{ fontSize: 14, color: 'var(--red)' }}>{errs.join('; ')}</div>}
             </div>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {onPromoteDraft && lstate !== 'validation_failed' && (
-                <button className="pl-btn sm primary" disabled={busy} onClick={() => onPromoteDraft(d.id, false)}>Promote</button>
+                <button className="pl-btn sm primary" disabled={busy} onClick={() => {if(confirm("Promote this draft to the active revision?"))onPromoteDraft(d.id, false)}}>Promote</button>
               )}
               {onPromoteDraft && lstate !== 'validation_failed' && d.is_stale && (
                 <>
@@ -181,7 +256,7 @@ export function DesignWorkspaceView({
         );
       })}
       {reconPreview && (
-        <div style={{ marginTop: 10, padding: 10, background: 'var(--surface-alt)', border: '1px solid var(--border)', borderRadius: 6, fontSize: 12 }}>
+        <div style={{ marginTop: 10, padding: 10, background: 'var(--surface-alt)', border: '1px solid var(--border)', borderRadius: 6, fontSize: 14 }}>
           <div style={{ fontWeight: 700, marginBottom: 4 }}>
             3-Way Reconciliation Preview: <span className="pl-mono">{reconPreview.draft_revision_id}</span> (base: {reconPreview.base_revision_id || 'none'} → current: {reconPreview.current_revision_id || 'none'})
           </div>
@@ -219,56 +294,196 @@ export function DesignWorkspaceView({
   const importPanel = (
     <div className="pl-card" style={{ marginBottom: 16 }}>
       <div className="pl-card-head">
-        <h3>Geometry Import & Revision Upload</h3>
+        <h3>Drawing Ingestion & Revision Upload</h3>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-          <button className="pl-btn sm" onClick={() => void loadTemplate('baseline')}>Load Starter Template (R01)</button>
-          <button className="pl-btn sm" onClick={() => void loadTemplate('revision')}>Load Sample Revision (R02)</button>
-          {geomJson && <button className="pl-btn sm" onClick={downloadJson}><Download size={12} /> Download JSON</button>}
+          <button className={`pl-btn sm ${importMode === 'pdf' ? 'primary' : ''}`} onClick={() => setImportMode('pdf')}>Vector PDF</button>
+          <button className={`pl-btn sm ${importMode === 'json' ? 'primary' : ''}`} onClick={() => setImportMode('json')}>Geometry JSON</button>
+          {importMode === 'json' && (
+            <>
+              {geomJson && <button className="pl-btn sm" onClick={downloadJson}><Download size={12} /> Download JSON</button>}
+            </>
+          )}
         </div>
       </div>
       <div className="pl-grid pl-grid-2" style={{ marginBottom: 8 }}>
         <div>
           <label className="pl-label">Revision code</label>
-          <input className="pl-input" value={revCode} onChange={e => setRevCode(e.target.value)} placeholder="e.g. R01" />
+          <input className="pl-input" value={revCode} onChange={e => setRevCode(e.target.value)} placeholder="e.g. R01" maxLength={24} />
+          {duplicate && <span role="alert">Revision already saved. <button type="button" onClick={()=>setRevCode(nextCode())}>Use {nextCode()}</button></span>}
         </div>
         <div>
           <label className="pl-label">Stated revision description</label>
-          <input className="pl-input" value={revNote} onChange={e => setRevNote(e.target.value)} placeholder="e.g. Baseline angled frontage plan" />
+          <input className="pl-input" value={revNote} onChange={e => setRevNote(e.target.value)} placeholder="e.g. Minor internal bedroom modification" />
         </div>
       </div>
-      <div style={{ marginBottom: 8 }}>
-        <label className="pl-label">Upload JSON file or edit directly</label>
-        <input
-          type="file"
-          accept=".json,application/json"
-          onChange={e => {
-            const f = e.target.files?.[0];
-            if (!f) return;
-            f.text().then(txt => setGeomJson(txt));
-          }}
-        />
-      </div>
-      <textarea
-        className="pl-textarea pl-mono"
-        rows={5}
-        value={geomJson}
-        onChange={e => setGeomJson(e.target.value)}
-        placeholder='Paste structured site_geometry JSON (units, coordinate_reference, plot_boundary, ...)'
-      />
-      {valMsg && (
-        <div className={`pl-banner ${valOk ? 'info' : 'err'}`} style={{ marginTop: 8, marginBottom: 0 }}>
-          <span>{valMsg}</span>
+      {importMode === 'pdf' ? (
+        <div>
+          <div className="pl-grid pl-grid-2" style={{ marginBottom: 8 }}>
+            <div>
+              <label className="pl-label">Upload supported vector engineering PDF</label>
+              <label>PDF page<input className="pl-input" type="number" min="1" max="50" value={pageNumber} onChange={e=>{setPageNumber(Number(e.target.value));setPdfPreviewStale(Boolean(pdfExtraction));setPdfRoleOverrides({})}}/></label>
+              <input
+                type="file"
+                accept=".pdf,application/pdf"
+                aria-label="Upload vector PDF"
+                onChange={e => {
+                  const f = e.target.files?.[0] || null;
+                  setPdfFile(f);
+                  setPdfPreviewStale(false);
+                  setPdfExtraction(null);
+                  setPdfRoleOverrides({});
+                }}
+              />
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+              <div>
+                <label className="pl-label">Manual plot width (m, optional)</label>
+                <input className="pl-input" style={{ width: 140 }} value={pdfPlotWidthM} onChange={e => { setPdfPlotWidthM(e.target.value); if (pdfExtraction) setPdfPreviewStale(true); }} placeholder="e.g. 60" />
+              </div>
+              <div>
+                <label className="pl-label">Scale pt/m (optional)</label>
+                <input className="pl-input" style={{ width: 120 }} value={pdfScalePtPerM} onChange={e => { setPdfScalePtPerM(e.target.value); if (pdfExtraction) setPdfPreviewStale(true); }} placeholder="e.g. 8.2" />
+              </div>
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+            <button className="pl-btn sm primary" disabled={busy || pdfBusy || !pdfFile} onClick={() => void extractPdf()}>
+              {pdfPreviewStale ? 'Recalculate Preview' : 'Extract Vector Geometry'}
+            </button>
+            <button className="pl-btn sm" disabled={invalidCode || busy || pdfBusy || !pdfExtraction?.upload_id || pdfPreviewStale} onClick={() => void commitPdf(true)}>
+              Save as Draft
+            </button>
+            <button className="pl-btn sm primary" disabled={invalidCode || busy || pdfBusy || !pdfExtraction?.calibration_confirmed || pdfPreviewStale || (pdfExtraction?.critical_ambiguities || []).length > 0} onClick={() => void commitPdf(false)}>
+              <Upload size={13} /> Confirm &amp; Save Revision
+            </button>
+          </div>
+          {pdfPreviewStale && (
+            <div className="pl-banner warn" style={{ marginBottom: 6 }}>
+              <span>Page, calibration or role overrides changed. Click <strong>Recalculate Preview</strong> before committing so the preview matches backend geometry.</span>
+            </div>
+          )}
+          {pdfExtraction && (
+            <div style={{ padding: 10, background: 'var(--surface-alt)', border: '1px solid var(--border)', borderRadius: 6, fontSize: 14 }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 6, alignItems: 'center' }}>
+                <span className={`pl-badge ${pdfExtraction.calibration_confirmed ? 'ok' : 'warn'}`}>{pdfExtraction.status}</span>
+                <span className="pl-badge neutral">{pdfExtraction.input_mode}</span>
+                {pdfExtraction.calibration?.calibration_method && (
+                  <span className="pl-badge neutral">Calibration: {pdfExtraction.calibration.calibration_method}</span>
+                )}
+                <span className="pl-muted" style={{ fontSize: 14 }}>
+                  Page {pdfExtraction.page_number}/{pdfExtraction.page_count || 1} · {(pdfExtraction.vector_objects || []).length} vector object(s)
+                </span>
+              </div>
+              {(pdfExtraction.warnings || []).length > 0 && (
+                <div className="pl-banner warn" style={{ marginBottom: 6 }}>
+                  <span>{pdfExtraction.warnings.join(' · ')}</span>
+                </div>
+              )}
+              <div style={{ display: 'flex', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
+                <input
+                  className="pl-input"
+                  style={{ width: 200, padding: '4px 7px' }}
+                  placeholder="Search object ID, role or label…"
+                  value={pdfObjSearch}
+                  onChange={e => setPdfObjSearch(e.target.value)}
+                />
+                <select
+                  className="pl-select"
+                  style={{ width: 140, padding: '4px 6px' }}
+                  aria-label="Filter vector objects"
+                  value={pdfObjFilter}
+                  onChange={e => setPdfObjFilter(e.target.value as any)}
+                >
+                  <option value="all">All ({(pdfExtraction.vector_objects || []).length})</option>
+                  <option value="mapped">Mapped</option>
+                  <option value="ambiguous">Ambiguous</option>
+                  <option value="unassigned">Unassigned</option>
+                </select>
+              </div>
+              <div style={{ maxHeight: 240, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 4, padding: '2px 6px', background: 'var(--surface)' }}>
+                {(pdfExtraction.vector_objects || [])
+                  .filter((vo: any) => {
+                    const role = pdfRoleOverrides[vo.object_id] ?? vo.assigned_role ?? '';
+                    if (pdfObjFilter === 'mapped' && !role) return false;
+                    if (pdfObjFilter === 'ambiguous' && vo.confidence !== 'ambiguous') return false;
+                    if (pdfObjFilter === 'unassigned' && role) return false;
+                    const q = pdfObjSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return `${vo.object_id} ${role} ${(vo.contained_labels || []).join(' ')}`.toLowerCase().includes(q);
+                  })
+                  .map((vo: any) => (
+                    <div key={vo.object_id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 0', borderBottom: '1px solid var(--border)', flexWrap: 'wrap' }}>
+                      <span className="pl-mono" style={{ width: 68 }}>{vo.object_id}</span>
+                      <span className={`pl-badge ${vo.confidence === 'high' || vo.confidence === 'engineer_confirmed' ? 'ok' : vo.confidence === 'ambiguous' ? 'warn' : 'neutral'}`}>
+                        {vo.confidence}
+                      </span>
+                      <select
+                        className="pl-select"
+                        style={{ width: 185, padding: '3px 5px' }}
+                        aria-label={`Role for ${vo.object_id}`}
+                        value={pdfRoleOverrides[vo.object_id] ?? vo.assigned_role ?? ''}
+                        onChange={e => {
+                          setPdfRoleOverrides(prev => ({ ...prev, [vo.object_id]: e.target.value }));
+                          setPdfPreviewStale(true);
+                        }}
+                      >
+                        <option value="">unassigned</option>
+                        {['plot_boundary', 'building_footprint', 'driveway', 'public_road_frontage', 'public_pavement', 'pedestrian_crossing', 'accessible_route_branch', 'pedestrian_route_main', 'water_corridor', 'electrical_corridor', 'emergency_corridor', 'parking_ramp'].map(r => (
+                          <option key={r} value={r}>{r}</option>
+                        ))}
+                      </select>
+                      <span className="pl-muted" style={{ fontSize: 14 }}>
+                        {(vo.strict_labels || vo.contained_labels || []).join(', ') || vo.geom_type}
+                        {vo.eng_bbox ? ` · [${vo.eng_bbox.join(', ')}] m` : ''}
+                      </span>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+          {valMsg && (
+            <div className={`pl-banner ${valOk ? 'info' : 'err'}`} style={{ marginTop: 8, marginBottom: 0 }}>
+              <span>{valMsg}</span>
+            </div>
+          )}
         </div>
+      ) : (
+        <>
+          <div style={{ marginBottom: 8 }}>
+            <label className="pl-label">Upload JSON file or edit directly</label>
+            <input
+              type="file"
+              accept=".json,application/json"
+              onChange={e => {
+                const f = e.target.files?.[0];
+                if (!f) return;
+                f.text().then(txt => setGeomJson(txt));
+              }}
+            />
+          </div>
+          <textarea
+            className="pl-textarea pl-mono"
+            rows={5}
+            value={geomJson}
+            onChange={e => setGeomJson(e.target.value)}
+            placeholder='Paste structured site_geometry JSON (units, coordinate_reference, plot_boundary, ...)'
+          />
+          {valMsg && (
+            <div className={`pl-banner ${valOk ? 'info' : 'err'}`} style={{ marginTop: 8, marginBottom: 0 }}>
+              <span>{valMsg}</span>
+            </div>
+          )}
+          <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+            <button className="pl-btn sm" disabled={busy || !geomJson.trim()} onClick={() => void validateJson()}>Validate Geometry</button>
+            <button className="pl-btn sm" disabled={busy || !geomJson.trim() || invalidCode} onClick={() => submitImport(true)}>
+              Save as Draft
+            </button>
+            <button className="pl-btn sm primary" disabled={busy || !geomJson.trim() || invalidCode} onClick={() => submitImport(false)}>
+              <Upload size={13} /> {workspace.revisions.length === 0 ? 'Upload Baseline Revision' : 'Upload Revision'}
+            </button>
+          </div>
+        </>
       )}
-      <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
-        <button className="pl-btn sm" disabled={busy || !geomJson.trim()} onClick={() => void validateJson()}>Validate Geometry</button>
-        <button className="pl-btn sm" disabled={busy || !geomJson.trim() || !revCode.trim()} onClick={() => submitImport(true)}>
-          Save as Draft
-        </button>
-        <button className="pl-btn sm primary" disabled={busy || !geomJson.trim() || !revCode.trim()} onClick={() => submitImport(false)}>
-          <Upload size={13} /> {workspace.revisions.length === 0 ? 'Upload Baseline Revision' : 'Upload Revision'}
-        </button>
-      </div>
     </div>
   );
 
@@ -280,16 +495,15 @@ export function DesignWorkspaceView({
       <div>
         <div className="pl-page-header">
           <div>
-            <div className="pl-eyebrow">Custom Project Setup</div>
-            <h1>{workspace.project.name} — Awaiting Baseline Geometry</h1>
-            <p>Load the angled starter template or upload your own validated structured site geometry JSON to establish a baseline revision.</p>
+
+<h1>Baseline drawing</h1>
           </div>
         </div>
         <div className="pl-banner info" style={{ marginBottom: 14 }}>
           <span style={{ flex: 1 }}>This project has no established baseline. Upload and validate a baseline before comparing revisions.</span>
-          <button className="pl-btn sm" disabled={busy} onClick={() => onRunAgent('Compare revisions')}>Compare revisions</button>
         </div>
         {importPanel}
+        {job && onCancelJob && <InvestigationProgress job={job} onCancel={onCancelJob}/>}
         {draftsPanel}
       </div>
     );
@@ -298,16 +512,32 @@ export function DesignWorkspaceView({
   const filteredChanges = (changes?.changes || []).filter(c =>
     changeFilter === 'all' ? true : changeFilter === 'undeclared' ? !c.declared : c.declared
   );
-  const latestRun = agentRuns[0];
-  const baselineDoc = workspace.documents.find(d => d.revision_id === baseRev.id && d.drawing_id === 'A-101');
-  const activeDoc = workspace.documents.find(d => d.revision_id === activeRev.id && d.drawing_id === 'A-101');
+  const latestRun = agentRuns.find(r => r.revision_id === activeRev.id);
+  const interpretation=latestRun?.final_model_synthesis_accepted && latestRun.inference_provenance==='validated_live_inference'
+    ? latestRun.final_assessment?.model_interpretation : undefined;
+  const priorities=[...new Set((interpretation?.rendered_items||[]).map(item=>
+    (item.priority==='high'?'High priority: ':'')+(item.interpretation_type||'review evidence').replaceAll('_',' ')
+  ))];
+  const readableFinding=(summary:string)=>summary
+    .replace(/^[^:]+:\s*[a-z]+(?:_[a-z]+)+\s*[^a-zA-Z0-9]+/,'')
+    .replace('synthetic 2.0 m threshold','2.0 m test threshold (not a regulatory limit)');
+  const checks = [
+    ['Accessibility','evaluate_accessibility'],
+    ['Pedestrian routes','evaluate_pedestrian_connectivity'],
+    ['Utilities','evaluate_utility_impacts'],
+    ['Emergency access','evaluate_emergency_access']
+  ].map(([label,tool])=>({label,step:latestRun?.steps.filter(s=>s.tool===tool).at(-1)}))
+  const activeDims = drivewayDimensions(activeRev.site_geometry?.driveway);
+  const baseDims = drivewayDimensions(baseRev.site_geometry?.driveway);
+  const baselineDoc = workspace.documents.find(d => d.role!=="supporting" && d.revision_id === baseRev.id);
+  const activeDoc = workspace.documents.find(d => d.role!=="supporting" && d.revision_id === activeRev.id);
 
   return (
     <div>
       <div className="pl-page-header">
         <div>
-          <div className="pl-eyebrow">Invisible Change Detection · Interactive 2D Geometry</div>
-          <h1>Design Workspace</h1>
+
+          <h1>Drawings</h1>
           <p>Stated revision note for <strong>{activeRev.revision_code}</strong>: “{activeRev.stated_description}”</p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -320,44 +550,11 @@ export function DesignWorkspaceView({
             onChange={e => onActivateRevision(e.target.value)}
           >
             {workspace.revisions.map(r => (
-              <option key={r.id} value={r.id}>{r.label}</option>
+              <option key={r.id} value={r.id}>{r.revision_code}</option>
             ))}
           </select>
           <button className="pl-btn sm" onClick={() => setShowImport(v => !v)}>
             <Upload size={13} /> {showImport ? 'Hide Import' : 'Import Revision'}
-          </button>
-          <input
-            className="pl-input"
-            style={{ width: 240, padding: '5px 8px' }}
-            aria-label="Custom agent goal"
-            value={agentGoal}
-            onChange={e => setAgentGoal(e.target.value)}
-            placeholder="Custom goal (optional)..."
-          />
-          <select
-            className="pl-select"
-            style={{ width: 175, padding: '5px 6px' }}
-            aria-label="Agent execution mode"
-            value={execMode}
-            onChange={e => setExecMode(e.target.value)}
-          >
-            <option value="offline_deterministic">Offline deterministic</option>
-            <option value="model_assisted_multiturn">Model-assisted multi-turn</option>
-          </select>
-          <select
-            className="pl-select"
-            style={{ width: 155, padding: '5px 6px' }}
-            aria-label="AI provider"
-            value={authorizedProviders.includes(providerChoice) ? providerChoice : authorizedProviders[0]}
-            onChange={e => setProviderChoice(e.target.value)}
-          >
-            {authorizedProviders.map(p => (
-              <option key={p} value={p}>{p}</option>
-            ))}
-          </select>
-          <button className="pl-btn primary" disabled={busy} onClick={() => onRunAgent(agentGoal.trim() || undefined, execMode, providerChoice || undefined)}>
-            {busy ? <LoaderCircle size={14} className="pl-spin" /> : <Bot size={14} />}
-            Investigate with Agent
           </button>
         </div>
       </div>
@@ -376,82 +573,33 @@ export function DesignWorkspaceView({
 
       {/* View mode switcher */}
       <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
-        <button className={`pl-btn sm ${viewMode === 'canvas' ? 'primary' : ''}`} onClick={() => setViewMode('canvas')}><Layers size={13} /> Structured 2D Canvas</button>
-        <button className={`pl-btn sm ${viewMode === 'overlay' ? 'primary' : ''}`} onClick={() => setViewMode('overlay')}><Eye size={13} /> PDF Diff Overlay (OpenCV)</button>
-        <button className={`pl-btn sm ${viewMode === 'sidebyside' ? 'primary' : ''}`} onClick={() => setViewMode('sidebyside')}>Side-by-Side Vector PDFs</button>
+        <button className={`pl-btn sm ${viewMode === 'canvas' ? 'primary' : ''}`} onClick={() => setViewMode('canvas')}><Layers size={13} /> Geometry</button>
+        <button className={`pl-btn sm ${viewMode === 'overlay' ? 'primary' : ''}`} onClick={() => setViewMode('overlay')}><Eye size={13} /> Differences</button>
+        <button className={`pl-btn sm ${viewMode === 'sidebyside' ? 'primary' : ''}`} onClick={() => setViewMode('sidebyside')}>Side by side</button>
+        {!focusDrawing && <label className="resizeInspector">Inspector width <input type="range" min="24" max="48" value={inspectorWidth} onChange={event=>resizeInspector(Number(event.target.value))}/></label>}
+        <button className="pl-btn sm" aria-pressed={focusDrawing} onClick={() => setFocusDrawing(v => !v)}>{focusDrawing ? 'Show inspector' : 'Focus drawing'}</button>
       </div>
 
-      <div className="pl-grid" style={{ gridTemplateColumns: 'minmax(0, 1.7fr) minmax(300px, 1fr)', alignItems: 'start' }}>
+      <div style={{"--inspector-width":inspectorWidth+"%"} as React.CSSProperties} className={`workspace-grid ${focusDrawing ? 'drawing-focus' : ''}`}>
         <div>
           {viewMode === 'canvas' && (
             <SiteCanvas
               siteGeometry={activeRev.site_geometry}
-              baselineDrivewayBbox={baseRev.site_geometry?.driveway?.bbox}
-              undeclaredDriveway={Boolean(changes?.has_undeclared_changes)}
-              onSelectElement={setSelectedEl}
+              baselineGeometry={baseRev.site_geometry}
+              undeclaredDriveway={Boolean(changes?.changes?.some(c => !c.declared && c.element_id === "EL-DRIVEWAY"))}
+              onSelectElement={id=>{setSelectedEl(id);setPanel('Properties')}}
+              selectedElementId={selectedEl}
             />
           )}
-          {viewMode === 'overlay' && (
-            <div className="pl-card">
-              <div className="pl-card-head">
-                <h3>OpenCV PDF Alignment & Pixel Diff ({baseRev.id} → {activeRev.id})</h3>
-                <span className="pl-badge neutral">Red: removed · Green: added · Purple box: changed region</span>
-              </div>
-              <img
-                src={`/api/v2/projects/${workspace.project.id}/changes/overlay?from_rev=${baseRev.id}&to_rev=${activeRev.id}&page=1`}
-                alt="PDF change overlay"
-                style={{ width: '100%', borderRadius: 6, border: '1px solid var(--border)' }}
-              />
-            </div>
-          )}
-          {viewMode === 'sidebyside' && (
-            <div className="pl-grid pl-grid-2">
-              <div className="pl-card">
-                <div className="pl-card-head">
-                  <h3>Baseline ({baseRev.id})</h3>
-                  {baselineDoc && <button className="pl-btn sm" onClick={() => onOpenDoc(baselineDoc.id, baselineDoc.title)}>Open PDF</button>}
-                </div>
-                {baselineDoc ? <img src={`/api/v2/documents/${baselineDoc.id}/pages/1`} alt="Baseline PDF" style={{ width: '100%', borderRadius: 4, border: '1px solid var(--border)' }} /> : <p className="pl-muted">Unavailable</p>}
-              </div>
-              <div className="pl-card">
-                <div className="pl-card-head">
-                  <h3>Active ({activeRev.id})</h3>
-                  {activeDoc && <button className="pl-btn sm" onClick={() => onOpenDoc(activeDoc.id, activeDoc.title)}>Open PDF</button>}
-                </div>
-                {activeDoc ? <img src={`/api/v2/documents/${activeDoc.id}/pages/1`} alt="Active PDF" style={{ width: '100%', borderRadius: 4, border: '1px solid var(--border)' }} /> : <p className="pl-muted">No site plan PDF for this revision.</p>}
-              </div>
-            </div>
-          )}
-
-          {/* Legend */}
-          <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginTop: 10, fontSize: 11.5, color: 'var(--ink-muted)' }}>
-            <span><span className="pl-swatch" style={{ background: '#c23333', marginRight: 5 }} />Removed / Emergency corridor</span>
-            <span><span className="pl-swatch" style={{ background: '#147a52', marginRight: 5 }} />Added / Feasible / Accessible</span>
-            <span><span className="pl-swatch" style={{ background: '#d97706', marginRight: 5 }} />11kV / Review required</span>
-            <span><span className="pl-swatch" style={{ background: '#6b38b3', marginRight: 5 }} />Undeclared modification</span>
-          </div>
+          {viewMode!=='canvas'&&<Comparison key={[viewMode,baseRev.id,activeRev.id].join(':')} left={baselineDoc} right={activeDoc} overlay={viewMode==='overlay'} open={onOpenDoc}/>}
         </div>
-
         {/* Right inspector panel */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <div className="pl-card">
-            <div className="pl-card-head">
-              <h3>Selected Element</h3>
-              <span className="pl-mono pl-badge neutral">{selectedEl}</span>
-            </div>
-            <div style={{ fontSize: 12.5 }}>
-              {selectedEl === 'EL-DRIVEWAY' && (
-                <>
-                  <p><strong>Main Vehicle Driveway</strong></p>
-                  <p className="pl-muted">Centre X: {(activeRev.site_geometry?.driveway?.center_x_m ?? 0).toFixed(1)} m · Width: {(activeRev.site_geometry?.driveway?.width_m ?? 0).toFixed(1)} m</p>
-                  <p className="pl-muted">Baseline X: {(baseRev.site_geometry?.driveway?.center_x_m ?? 0).toFixed(1)} m</p>
-                </>
-              )}
-              {selectedEl !== 'EL-DRIVEWAY' && <p className="pl-muted">Synthetic 2D element inspected from structured site geometry (LOCAL_PLOT_METRES).</p>}
-            </div>
-          </div>
+        <div className="workspace-inspector" hidden={focusDrawing}>
+<div className="tabs">{['Changes','Properties','Evidence','Ask Plotline'].map(n=><button key={n} aria-pressed={panel===n} onClick={()=>setPanel(n)}>{n}</button>)}</div>
+{panel==='Evidence' && <section className="pl-card"><h3>Source documents</h3>{workspace.documents.map(d=><button key={d.id} className="rowlink" onClick={()=>onOpenDoc(d.id,d.title,d.selected_page)}>{d.title || d.drawing_id || d.id}</button>)}{!workspace.documents.length && <p>No documents linked.</p>}</section>}
+          {panel==='Ask Plotline' && job && job.status!=='completed' && onCancelJob && <InvestigationProgress job={job} onCancel={onCancelJob}/>}
 
-          <div className="pl-card">
+          <div hidden={panel!=="Changes"} className="pl-card">
             <div className="pl-card-head">
               <h3>Detected Changes ({filteredChanges.length})</h3>
               <select className="pl-select" style={{ width: 125, padding: '4px 6px' }} value={changeFilter} onChange={e => setChangeFilter(e.target.value as any)}>
@@ -463,82 +611,81 @@ export function DesignWorkspaceView({
             {filteredChanges.map(ch => (
               <div key={ch.id} style={{ padding: '9px 0', borderBottom: '1px solid var(--border)' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 3 }}>
-                  <strong style={{ fontSize: 12.5 }}>{ch.element_name}</strong>
+                  <button className="studio-change-select" onClick={() => {setPanel("Properties");setSelectedEl(ch.element_id);setViewMode('canvas');}}>{ch.element_name}</button>
                   <span className={`pl-badge ${ch.declared ? 'warn' : 'purple'}`}>{ch.declared ? 'DECLARED' : 'UNDECLARED'}</span>
                 </div>
-                <p className="pl-muted" style={{ fontSize: 12 }}>{ch.explanation}</p>
+                <details className="change-explanation"><summary>{typeof ch.delta_m === 'number' ? `Displacement: ${ch.delta_m.toFixed(1)} m` : String(ch.change_type).replace(/_/g,' ')} · Evidence</summary><p className="pl-muted">{ch.explanation}</p></details>
               </div>
             ))}
-            {!filteredChanges.length && <p className="pl-muted" style={{ fontSize: 12 }}><CheckCircle2 size={13} style={{ verticalAlign: 'middle' }} /> No changes match the selected filter.</p>}
+            {!filteredChanges.length && <p className="pl-muted" style={{ fontSize: 14 }}><CheckCircle2 size={13} style={{ verticalAlign: 'middle' }} /> No changes match the selected filter.</p>}
           </div>
 
-          <div className="pl-card">
+<section hidden={panel!=='Ask Plotline'} className="pl-card"><h3>Ask Plotline</h3><textarea className="pl-input" aria-label="Review question" value={agentGoal} onChange={e=>setAgentGoal(e.target.value)} placeholder="What changed in this revision?"/>{modelOptions}<button className="pl-btn primary" disabled={busy} onClick={()=>onRunAgent(agentGoal.trim()||undefined)}>Run review</button></section>
+          <div hidden={panel!=="Properties"} className="pl-card">
             <div className="pl-card-head">
-              <h3>Observable Agent Timeline</h3>
-              {latestRun && (
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {latestRun.stopping_reason && (
-                    <span className={`pl-badge ${latestRun.stopping_reason === 'goal_satisfied' ? 'ok' : latestRun.stopping_reason === 'insufficient_evidence' ? 'warn' : 'err'}`}>
-                      {latestRun.stopping_reason}
-                    </span>
-                  )}
-                  <span className="pl-badge neutral">
-                    {latestRun.execution_mode === 'live_model_assisted'
-                      ? 'Live model-assisted'
-                      : latestRun.execution_mode === 'mocked_model_assisted'
-                        ? 'Mocked model-assisted'
-                        : latestRun.execution_mode === 'mocked_hybrid'
-                          ? 'Mocked hybrid'
-                          : latestRun.execution_mode === 'hybrid'
-                            ? 'Hybrid execution'
-                            : latestRun.execution_mode === 'deterministic_recovery'
-                              ? 'Deterministic recovery'
-                              : latestRun.execution_mode === 'fallback_used'
-                                ? 'Fallback used'
-                                : 'Offline deterministic'}
-                  </span>
-                  {latestRun.inference_provenance && latestRun.inference_provenance !== 'none' && (
-                    <span className="pl-badge neutral">{latestRun.inference_provenance}</span>
-                  )}
-                </div>
+              <h3>Selected Element</h3>
+              <span className="pl-mono pl-badge neutral">{selectedEl}</span>
+            </div>
+            <div style={{ fontSize: 14 }}>
+              {selectedEl === 'EL-DRIVEWAY' && (
+                <>
+                  <p><strong>Main Vehicle Driveway</strong></p>
+                  <p className="pl-muted">Centre X: {activeDims ? activeDims.center.toFixed(1) + " m" : "Unknown"} · Width: {activeDims ? activeDims.width.toFixed(1) + " m" : "Unknown"}</p>
+                  <p className="pl-muted">Baseline X: {baseDims ? baseDims.center.toFixed(1) + " m" : "Unknown"}</p>
+                </>
               )}
+              {selectedEl !== 'EL-DRIVEWAY' && <p className="pl-muted">Selected supplied geometry. See layer details and engineering findings for available evidence.</p>}
             </div>
-            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 8 }}>
-              {[
-                'Check water utility conflicts and wheelchair access',
-                'Identify missing evidence',
-                'Compare revisions',
-              ].map((preset) => (
-                <button key={preset} className="pl-btn sm" style={{ fontSize: 10.5 }} onClick={() => setAgentGoal(preset)}>
-                  {preset}
-                </button>
-              ))}
-            </div>
+          </div>
+
+          {panel==='Ask Plotline' && latestRun && !['queued','running'].includes(job?.status||'') && <section className="pl-card review-result">
+            <h3>Review findings</h3>
+            <p>{latestRun.inference_provenance==='validated_live_inference' ?
+              (latestRun.investigation_trace?.actual_provider || latestRun.provider) + (latestRun.final_model_synthesis_accepted
+                ? ' · Verified model summary' : (latestRun.model_selected_validated_tools||0)>0
+                ? ' · Model selected checks, local summary' : ' · Response received, local findings only') :
+              ['nvidia','groq','gemini'].includes(latestRun.investigation_trace?.requested_provider||latestRun.provider) ? 'No verified provider response. Local findings only.' : 'Local checks'} · {activeRev.revision_code}</p>
+            <details><summary>Review question</summary><p>{latestRun.goal}</p></details>
+            {priorities.length>0 && <ul>{priorities.map(priority=><li key={priority}>{priority}</li>)}</ul>}
+            {(changes?.changes||[]).slice(0,3).map(c=><p key={c.id}>{c.element_name}{typeof c.delta_m==='number'?' moved '+c.delta_m.toFixed(1)+' m':' changed'}. {c.declared?'Listed in the revision note.':'Missing from the revision note.'}</p>)}
+            {latestRun.final_assessment?.authoritative_assessment?.authoritative_summary && <p>{readableFinding(latestRun.final_assessment.authoritative_assessment.authoritative_summary)}</p>}
+            {checks.map(({label,step})=><div key={label} style={{padding:'9px 0',borderTop:'1px solid var(--border)'}}>
+              <strong>{label}</strong>
+              <div>{!step?'Not checked in this review':step.execution_status==='succeeded' && !['tool_error','malformed_output'].includes(step.observation_status||'') ? readableFinding(step.summary||'No conclusion recorded'):'Unable to verify. Inspect evidence.'}</div>
+            </div>)}
+            <button className="pl-btn" onClick={()=>setPanel('Evidence')}>Inspect evidence</button>
+            <details><summary>Technical details and review steps</summary>
+            {interpretation?.summary && <p>{interpretation.summary}</p>}
+            <p>Validated model-selected checks: {latestRun.model_selected_validated_tools ?? 0}</p>
+            {latestRun.investigation_trace?.synthesis_calls!=null && <p>Summary requests: {latestRun.investigation_trace.synthesis_calls}. {latestRun.investigation_trace.synthesis_reason}</p>}
             {latestRun ? (
               <div>
-                <p style={{ fontSize: 12, marginBottom: 6 }}><strong>{latestRun.summary}</strong></p>
+                <p style={{ fontSize: 14, marginBottom: 6 }}><strong>{latestRun.summary}</strong></p>
                 {latestRun.investigation_trace && (
-                  <div className="pl-muted" style={{ fontSize: 10.5, marginBottom: 6 }}>
-                    Requested: <span className="pl-mono">{latestRun.investigation_trace.requested_provider || latestRun.provider}</span>
-                    {' · '}Actual: <span className="pl-mono">{latestRun.investigation_trace.actual_provider || latestRun.provider}</span>
-                    {latestRun.investigation_trace.model ? ` (${latestRun.investigation_trace.model})` : ''}
-                    {' · '}HTTP: <span className="pl-mono">{latestRun.investigation_trace.actual_http_attempts ?? 0}</span>
-                    {' · '}OK: <span className="pl-mono">{latestRun.investigation_trace.successful_generation_count ?? 0}</span>
-                    {latestRun.investigation_trace.token_usage && typeof latestRun.investigation_trace.token_usage.total_tokens === 'number'
-                      ? ` · Tokens: ${latestRun.investigation_trace.token_usage.input_tokens ?? '–'}/${latestRun.investigation_trace.token_usage.output_tokens ?? '–'} (${latestRun.investigation_trace.token_usage.total_tokens})`
-                      : ''}
-                    {latestRun.inference_provenance ? ` · Proof: ${latestRun.inference_provenance}` : ''}
-                    {typeof latestRun.investigation_trace.remaining_calls === 'number' ? ` · Rem: ${latestRun.investigation_trace.remaining_calls}` : ''}
-                    {typeof latestRun.investigation_trace.duration_ms === 'number' ? ` · ${latestRun.investigation_trace.duration_ms.toFixed(0)} ms` : ''}
-                  </div>
+                  <details style={{ marginBottom: 6, fontSize: 14 }}>
+                    <summary className="pl-muted" style={{ cursor: 'pointer' }}>Technical provenance &amp; provider details</summary>
+                    <div className="pl-muted" style={{ marginTop: 4 }}>
+                      Requested: <span className="pl-mono">{latestRun.investigation_trace.requested_provider || latestRun.provider}</span>
+                      {' · '}Actual: <span className="pl-mono">{latestRun.investigation_trace.actual_provider || latestRun.provider}</span>
+                      {latestRun.investigation_trace.model ? ` (${latestRun.investigation_trace.model})` : ''}
+                      {' · '}HTTP: <span className="pl-mono">{latestRun.investigation_trace.actual_http_attempts ?? 0}</span>
+                      {' · '}OK: <span className="pl-mono">{latestRun.investigation_trace.successful_generation_count ?? 0}</span>
+                      {latestRun.investigation_trace.token_usage && typeof latestRun.investigation_trace.token_usage.total_tokens === 'number'
+                        ? ` · Tokens: ${latestRun.investigation_trace.token_usage.input_tokens ?? '–'}/${latestRun.investigation_trace.token_usage.output_tokens ?? '–'} (${latestRun.investigation_trace.token_usage.total_tokens})`
+                        : ''}
+                      {latestRun.inference_provenance ? ` · Proof: ${latestRun.inference_provenance}` : ''}
+                      {typeof latestRun.investigation_trace.remaining_calls === 'number' ? ` · Rem: ${latestRun.investigation_trace.remaining_calls}` : ''}
+                      {typeof latestRun.investigation_trace.duration_ms === 'number' ? ` · ${latestRun.investigation_trace.duration_ms.toFixed(0)} ms` : ''}
+                    </div>
+                  </details>
                 )}
                 {latestRun.requested_execution_mode && latestRun.requested_execution_mode !== latestRun.execution_mode && (
-                  <div className="pl-muted" style={{ fontSize: 11, marginBottom: 6 }}>
+                  <div className="pl-muted" style={{ fontSize: 14, marginBottom: 6 }}>
                     Requested: <span className="pl-mono">{latestRun.requested_execution_mode}</span> · Actual: <span className="pl-mono">{latestRun.execution_mode}</span>
                     {latestRun.fallback_reason ? ` (${latestRun.fallback_reason})` : ''}
                   </div>
                 )}
-                {onResumeAgent && (latestRun.stopping_reason === 'insufficient_evidence' || latestRun.status === 'awaiting_evidence' || latestRun.status === 'partially_completed') && (
+                {!latestRun.synthetic_isolated_demo && onResumeAgent && (latestRun.stopping_reason === 'insufficient_evidence' || latestRun.status === 'awaiting_evidence' || latestRun.status === 'partially_completed') && (
                   <button className="pl-btn sm primary" style={{ marginBottom: 8 }} disabled={busy} onClick={() => onResumeAgent(latestRun.id)}>
                     Resume investigation with new evidence
                   </button>
@@ -551,14 +698,14 @@ export function DesignWorkspaceView({
                   </div>
                 )}
                 {latestRun.final_assessment && (
-                  <div style={{ marginBottom: 8, padding: 8, background: 'var(--surface-alt)', borderRadius: 6, border: '1px solid var(--border)', fontSize: 11.5 }}>
+                  <div style={{ marginBottom: 8, padding: 8, background: 'var(--surface-alt)', borderRadius: 6, border: '1px solid var(--border)', fontSize: 14 }}>
                     <div style={{ fontWeight: 700, marginBottom: 3 }}>
                       Authoritative Assessment ({latestRun.final_assessment.grounding_status || 'verified_observation_backed'})
                     </div>
                     {latestRun.final_assessment.authoritative_assessment?.conclusion_categories && (
                       <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: 4 }}>
                         {latestRun.final_assessment.authoritative_assessment.conclusion_categories.map((cat) => (
-                          <span key={cat} className={`pl-badge ${cat === 'observed_geometric_conflict' ? 'err' : cat === 'insufficient_evidence' || cat === 'unverified_condition' ? 'warn' : 'neutral'}`} style={{ fontSize: 10 }}>
+                          <span key={cat} className={`pl-badge ${cat === 'observed_geometric_conflict' ? 'err' : cat === 'insufficient_evidence' || cat === 'unverified_condition' ? 'warn' : 'neutral'}`} style={{ fontSize: 14 }}>
                             {cat}
                           </span>
                         ))}
@@ -607,13 +754,13 @@ export function DesignWorkspaceView({
                     {(latestRun.final_assessment.recommended_actions || []).slice(0, 2).map((act, idx) => (
                       <div key={idx} className="pl-muted">• {act}</div>
                     ))}
-                    {(latestRun.final_assessment.supporting_citations || []).length > 0 && (
+                    {!latestRun.synthetic_isolated_demo && (latestRun.final_assessment.supporting_citations || []).length > 0 && (
                       <div style={{ marginTop: 4, display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                         {(latestRun.final_assessment.supporting_citations || []).slice(0, 4).map((cit) => (
                           <button
                             key={cit.evidence_id}
                             className="pl-btn sm"
-                            style={{ fontSize: 10, padding: '2px 5px' }}
+                            style={{ fontSize: 14, padding: '2px 5px' }}
                             onClick={() => cit.evidence_id.startsWith('DOC-') ? onOpenDoc(cit.evidence_id, cit.document_title) : undefined}
                           >
                             {cit.evidence_id}{cit.revision_id ? ` (${cit.revision_id})` : ''}
@@ -627,20 +774,20 @@ export function DesignWorkspaceView({
                   <div className="pl-timeline-item" key={st.step} style={{ padding: '6px 0' }}>
                     <span className="pl-timeline-dot" />
                     <div>
-                      <div className="pl-mono" style={{ fontWeight: 700, fontSize: 11 }}>
+                      <div className="pl-mono" style={{ fontWeight: 700, fontSize: 14 }}>
                         {st.tool}{' '}
                         {st.execution_status === 'failed' && <span className="pl-badge err">failed</span>}
                         {st.observation_status === 'invalid_request' && <span className="pl-badge err">invalid_request</span>}
                       </div>
-                      <div className="pl-muted" style={{ fontSize: 11.5 }}>{st.summary}</div>
+                      <div className="pl-muted" style={{ fontSize: 14 }}>{st.summary}</div>
                     </div>
                   </div>
                 ))}
               </div>
             ) : (
-              <p className="pl-muted" style={{ fontSize: 12 }}>Click “Investigate with Agent” to run the adaptive tool workflow.</p>
+              <p className="pl-muted" style={{ fontSize: 14 }}>Click “Investigate with Agent” to run the adaptive tool workflow.</p>
             )}
-          </div>
+          </details></section>}
         </div>
       </div>
     </div>

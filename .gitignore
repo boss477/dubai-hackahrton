@@ -15,3 +15,8 @@ docs/audit_screenshots/
 .env
 .env.*
 !.env.example
+Test Drawings/Milton/
+Test Drawings/*.png
+Test Drawings/*.jpg
+*.bundle
+/Apply Plotline PR.cmd

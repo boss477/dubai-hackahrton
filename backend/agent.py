@@ -675,15 +675,15 @@ def decompose_goal(goal: str) -> list[str]:
     """Decompose a user goal into ALL matching engineering objectives (multi-objective)."""
     g = (goal or "").lower()
     objectives: list[str] = []
-    if any(k in g for k in ("utility", "water", "dewa", "electrical", "11kv", "pipe")):
+    if any(k in g for k in ("utility", "utilities", "underground", "water", "dewa", "electrical", "11kv", "pipe")):
         objectives.append("utility")
     if any(k in g for k in ("accessible", "accessibility", "wheelchair", "pedestrian", "crossing")):
         objectives.append("accessibility")
     if any(k in g for k in ("emergency", "fire", "hydrant", "civil defence")):
         objectives.append("emergency")
-    if any(k in g for k in ("alternative", "relocate", "move ", "find position", "candidate", "avoid")):
+    if any(k in g for k in ("alternative", "less disruptive", "configuration", "recommend", "relocate", "move ", "find position", "candidate", "avoid")):
         objectives.append("alternatives")
-    if any(k in g for k in ("reopen", "why was", "earlier review", "prior decision", "history")):
+    if any(k in g for k in ("reopen", "reassessment", "previous decision", "previous engineering decision", "why was", "earlier review", "prior decision", "history")):
         objectives.append("reopening")
     if any(k in g for k in ("missing", "supporting document", "gap", "insufficient")):
         objectives.append("missing_evidence")
@@ -956,6 +956,7 @@ def run_investigation(
     prior_evidence_fingerprint: str | None = None,
     provider_override: str | None = None,
     max_model_calls: int | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run an adaptive, observation-dependent multi-objective investigation."""
     if execution_mode is not None:
@@ -994,6 +995,7 @@ def run_investigation(
             requested_execution_mode=requested_execution_mode,
             parent_run_id=parent_run_id,
             prior_evidence_fingerprint=prior_evidence_fingerprint,
+            progress_callback=progress_callback,
         )
 
 
@@ -1006,6 +1008,7 @@ def _run_investigation_inner(
     requested_execution_mode: str,
     parent_run_id: str | None,
     prior_evidence_fingerprint: str | None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     t_start = time.perf_counter()
     started_at = _now()
@@ -1027,6 +1030,7 @@ def _run_investigation_inner(
     historical_contradictions: list[dict[str, Any]] = []
     proposed_discrepancies: list[dict[str, Any]] = []
     model_plan_used = False
+    decision_actions: list[str] = []
     model_turns = 0
     model_calls_attempted = 0
     model_responses_succeeded = 0
@@ -1186,6 +1190,8 @@ def _run_investigation_inner(
             stopping_reason = "time_budget_exhausted"
             return None, False
         seen_calls.add(sig)
+        if progress_callback is not None:
+            progress_callback({"type": "tool_started", "tool": tool_name, "source": source})
 
         assoc_objs = _objectives_for_tool(tool_name, accepted_objectives)
         is_mandatory = len(assoc_objs) > 0
@@ -1473,6 +1479,10 @@ def _run_investigation_inner(
             "timestamp": _now(),
         })
         decision_timeline.append({"event": "tool_executed", "tool": tool_name, "rationale": reason_for_action, "summary": summary_text, "source": source, "timestamp": _now()})
+        if progress_callback is not None:
+            progress_callback({"type": "tool_completed", "tool": tool_name, "source": source,
+                               "execution_status": exec_status, "observation_status": obs_status,
+                               "summary": summary_text, "evidence_ids": ev_ids})
         return (out if exec_status == "succeeded" else None), False
 
     # Seed queue or run multi-turn model loop using the EXACT SAME `_execute_tool_step` pipeline!
@@ -1487,6 +1497,13 @@ def _run_investigation_inner(
                 had_model_fallback = True
                 fallback_reason = fallback_reason or "budget_exhausted"
                 decision_timeline.append({"event": "budget_exhausted", "rationale": "Stopped model loop because investigation budget is exhausted.", "source": "system", "timestamp": _now()})
+                break
+            remaining = active_budget.remaining_calls() if active_budget else None
+            # Preserve one request for synthesis, including when corrections or retries are needed.
+            reserve = int(remaining is not None and (remaining > 1 or model_selected_validated_tools > 0))
+            if remaining == 1 and reserve:
+                decision_timeline.append({"event":"reserved_synthesis","source":"system","timestamp":_now(),
+                                          "rationale":"Complete mandatory checks locally before final interpretation."})
                 break
             cur_elig_reqs = _collect_eligible_evidence_requirements(
                 db, project_id, revision_id, inv_state, steps, accepted_objectives, domain_statuses, observation_registry
@@ -1512,14 +1529,17 @@ def _run_investigation_inner(
                     for r in cur_elig_reqs
                 ],
             }
-            dec_res = decide_next_agent_action(
-                goal,
-                state_snap,
-                reg_summary,
-                recent_obs_for_llm,
-                MODEL_CALLABLE_TOOL_NAMES,
-                max_corrections=MAX_OUTPUT_CORRECTIONS,
-            )
+            decision_scope = (investigation_budget_scope(max_calls=remaining-reserve)
+                              if reserve else contextlib.nullcontext())
+            with decision_scope:
+                dec_res = decide_next_agent_action(
+                    goal,
+                    state_snap,
+                    reg_summary,
+                    recent_obs_for_llm,
+                    MODEL_CALLABLE_TOOL_NAMES,
+                    max_corrections=MAX_OUTPUT_CORRECTIONS,
+                )
             model_turns += 1
             if dec_res.get("inference_attempted"):
                 model_calls_attempted += 1
@@ -1543,6 +1563,7 @@ def _run_investigation_inner(
                 model_decisions_after_observation += 1
             dec = dec_res["decision"]
             action = dec["action"]
+            decision_actions.append(action)
             rationale = dec.get("rationale") or ""
 
             if action == "finish_investigation":
@@ -2249,6 +2270,14 @@ def _run_investigation_inner(
             "duration_ms": round((time.perf_counter() - t_start) * 1000.0, 2),
             "grounding_status": final_assessment.get("grounding_status"),
             "final_synthesis_accepted": final_model_synthesis_accepted,
+            "synthesis_calls": active_budget.snapshot()["synthesis_calls"] if active_budget else 0,
+            "synthesis_reason": synthesis_fallback_reason or (
+                "no_validated_model_tool" if multiturn_active and not model_plan_used else
+                "synthesis_unavailable" if not synth_usable else None
+            ),
+            "decision_calls": active_budget.snapshot()["decision_calls"] if active_budget else 0,
+            "correction_calls": active_budget.snapshot()["correction_calls"] if active_budget else 0,
+            "decision_actions": decision_actions,
             "stopping_reason": stopping_reason,
             "fallback_reason": fallback_reason or synthesis_fallback_reason,
         },

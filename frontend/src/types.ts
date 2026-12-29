@@ -22,7 +22,7 @@ export type ImpactStatus =
   | 'manual_review_required';
 
 export interface Geometry {
-  type: 'Polygon' | 'LineString' | 'Point';
+  type: 'Polygon' | 'MultiPolygon' | 'LineString' | 'MultiLineString' | 'Point';
   coordinates: any;
   bbox?: number[];
   area_sqm?: number;
@@ -87,6 +87,7 @@ export interface V2Revision {
 }
 
 export interface V2Document {
+  selected_page?: number;
   id: string;
   project_id: string;
   revision_id: string;
@@ -170,7 +171,10 @@ export interface V2Workspace {
     model: string;
     status?: string;
     supported_providers?: string[];
+    nvidia_model?: string;
+    credentials_available?: Record<string,boolean>;
     authorized_providers?: string[];
+    nvidia_synthetic_demo_enabled?: boolean;
     external_configured: boolean;
     inference_mode: string;
     privacy_note: string;
@@ -294,6 +298,8 @@ export interface ScenarioResult {
 }
 
 export interface AgentRun {
+  synthetic_isolated_demo?: boolean;
+  persisted_in_workspace?: boolean;
   id: string;
   goal: string;
   revision_id: string;
@@ -306,6 +312,7 @@ export interface AgentRun {
   fallback_reason?: string | null;
   rejected_actions?: Array<Record<string, any>>;
   model_turns?: number;
+  final_model_synthesis_accepted?: boolean;
   model_selected_validated_tools?: number;
   deterministic_tool_executions?: number;
   plan_version?: number;
@@ -321,6 +328,8 @@ export interface AgentRun {
     model?: string | null;
     requested_execution_mode?: string;
     actual_execution_mode?: string;
+    synthesis_calls?: number;
+    synthesis_reason?: string | null;
     actual_http_attempts?: number;
     successful_generation_count?: number;
     model_call_count?: number;

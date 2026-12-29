@@ -14,7 +14,7 @@ export function BenchmarkView({ benchmark, busy, onRunBenchmark }: Props) {
     <div>
       <div className="pl-page-header">
         <div>
-          <div className="pl-eyebrow">PlotBench · Isolated Synthetic Evaluation</div>
+
           <h1>Measured Benchmark Results</h1>
           <p>Ground-truth labels in <code className="pl-mono">backend/plotbench_data.py</code> are strictly isolated from inference modules. External LLM metrics are left null when unconfigured.</p>
         </div>

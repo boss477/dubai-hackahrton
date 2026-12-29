@@ -95,6 +95,10 @@ def store_document(db, project, name, role, content, data_dir: Path | str | None
     return doc_id
 
 
+def fixtures_enabled(directory):
+    return os.environ.get("PLOTLINE_TEST_FIXTURES") == "1" and Path(directory).resolve() != (Path(__file__).parent / "data").resolve()
+
+
 def initialize(data_dir: Path | str | None = None):
     d_dir = _resolve_dir(data_dir)
     d_dir.mkdir(parents=True, exist_ok=True)
@@ -106,6 +110,29 @@ def initialize(data_dir: Path | str | None = None):
         CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, project_id TEXT, action TEXT, detail TEXT, created_at TEXT);
         ''')
         migrate(db)
+        db.execute("CREATE TABLE IF NOT EXISTS project_visibility (project_id TEXT PRIMARY KEY, state TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS project_records (id TEXT PRIMARY KEY, project_id TEXT, kind TEXT, payload TEXT, updated_at TEXT)")
+        db.executescript("""
+        CREATE TRIGGER IF NOT EXISTS review_on_revision_change
+        AFTER UPDATE OF active_revision_id ON v2_projects
+        WHEN COALESCE(OLD.active_revision_id,'')<>COALESCE(NEW.active_revision_id,'')
+        BEGIN
+          INSERT INTO v2_audit_events(id,project_id,event_type,actor,detail,metadata,created_at)
+          SELECT lower(hex(randomblob(16))),NEW.id,'revision_reassessment','system',
+            'Revision changed. Review '||json_extract(payload,'$.title'),
+            json_object('record',id,'revision_id',NEW.active_revision_id),strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          FROM project_records WHERE project_id=NEW.id AND json_extract(payload,'$.status') IN ('Resolved','Confirmed');
+          UPDATE v2_conditions SET verification_state='pending_review',evidence_status='insufficient_evidence'
+          WHERE project_id=NEW.id AND id IN (SELECT id FROM project_records WHERE project_id=NEW.id
+            AND kind='requirement' AND json_extract(payload,'$.status')='Confirmed');
+          UPDATE project_records SET payload=json_set(payload,'$.status',CASE kind WHEN 'issue' THEN 'Reopened'
+            ELSE 'Reassessment required' END,'$.reviewRevision',NEW.active_revision_id),
+            updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          WHERE project_id=NEW.id AND kind IN ('issue','requirement') AND json_extract(payload,'$.status') IN ('Resolved','Confirmed');
+        END;
+        """)
+        if not fixtures_enabled(d_dir):
+            return
         seed_al_safa_project(db, d_dir)
         if not db.execute('SELECT id FROM projects LIMIT 1').fetchone():
             project = uuid.uuid4().hex
@@ -176,7 +203,7 @@ def create_app(data_dir: Path | str | None = None, provider_policy: Any | None =
     @instance.get('/api/projects')
     def list_projects(request: Request):
         with database(get_app_data_dir(request)) as db:
-            return [dict(row) for row in db.execute('SELECT id,name,location,demo,created_at FROM projects ORDER BY created_at')]
+            return [dict(row) for row in db.execute('SELECT id,name,location,demo,created_at FROM projects WHERE demo=0 OR ? ORDER BY created_at', (fixtures_enabled(get_app_data_dir(request)),))]
 
     @instance.post('/api/projects', status_code=201)
     def new_project(body: NewProject, request: Request):
@@ -326,6 +353,14 @@ def create_app(data_dir: Path | str | None = None, provider_policy: Any | None =
             return draft_question(json.loads(row["payload"]))
         except (httpx.HTTPError, KeyError, ValueError) as error:
             raise HTTPException(503, "Local model unavailable. Start Ollama and install the model specified in the setup guide.") from error
+
+    @instance.middleware("http")
+    async def fixture_routes(request, call_next):
+        path = request.url.path
+        if path.startswith(("/api/v2/demo/", "/api/v2/templates/", "/api/v2/benchmark/")) or path.endswith("/sample-reply"):
+            if not fixtures_enabled(get_app_data_dir(request)):
+                return JSONResponse({"detail": "Unavailable"}, status_code=404)
+        return await call_next(request)
 
     instance.include_router(v2_router)
 

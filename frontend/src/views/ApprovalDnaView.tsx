@@ -5,6 +5,8 @@ import { statusLabel, statusTone } from '../api';
 
 interface Props {
   conditions: ApprovalCondition[];
+  dependencyPaths?: any[];
+  hasHistoricalCorrespondence?: boolean;
   findings: V2Finding[];
   staleDocs: any[];
   busy?: boolean;
@@ -21,7 +23,7 @@ interface Props {
   ) => void;
 }
 
-export function ApprovalDnaView({ conditions, findings, staleDocs, busy = false, onOpenDoc, onUpdateCondition }: Props) {
+export function ApprovalDnaView({ conditions, dependencyPaths = [], hasHistoricalCorrespondence = false, findings, staleDocs, busy = false, onOpenDoc, onUpdateCondition }: Props) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editProp, setEditProp] = useState('');
   const [editOp, setEditOp] = useState('');
@@ -40,16 +42,57 @@ export function ApprovalDnaView({ conditions, findings, staleDocs, busy = false,
     <div>
       <div className="pl-page-header">
         <div>
-          <div className="pl-eyebrow">Approval DNA · Explicit Conditions vs. Observed Properties</div>
-          <h1>Approval Conditions & Reassessment</h1>
-          <p>Tracks every documented engineering condition, verification state, unit-normalised evaluation, source quotation, and reassessment history.</p>
+
+          <h1>Condition checks</h1>
+
         </div>
       </div>
+
+      {!hasHistoricalCorrespondence ? (
+        <div className="pl-banner info" style={{ marginBottom: 14 }}>
+          <Info size={16} />
+          <span>
+            <strong>Historical rationale unavailable:</strong> No historical approval correspondence or NOC records exist for this project.
+          </span>
+        </div>
+      ) : (
+        <div className="pl-card" style={{ marginBottom: 16 }}>
+          <div className="pl-card-head">
+            <h2>Evidence-Linked Dependency Paths ({dependencyPaths.length})</h2>
+            <span className="pl-badge neutral">Derived from real project records</span>
+          </div>
+          {dependencyPaths.map((dp: any) => (
+            <div key={dp.id} className="dependency-path">
+              <div className="dependency-track">
+                <div><small>Historical decision</small><strong>{dp.decision_id}</strong><span>{dp.source_document_name}</span></div>
+                <span className="dependency-arrow">→</span>
+                <div><small>Condition / property</small><strong>{String(dp.original_property || 'Unspecified').replace(/_/g,' ')}</strong><span>{String(dp.relationship_type || '').replace(/_/g,' ')}</span></div>
+                <span className="dependency-arrow">→</span>
+                <div><small>Current element</small><strong>{String(dp.affected_element || 'site geometry').replace(/_/g,' ')}</strong></div>
+                <span className="dependency-arrow">→</span>
+                <div><small>Public consequence</small><strong>{String(dp.community_domain || 'Requires review').replace(/_/g,' ')}</strong>{dp.community_status&&<span className={`pl-badge ${statusTone(dp.community_status)}`}>{statusLabel(dp.community_status)}</span>}</div>
+              </div>
+              <div className="pl-muted" style={{ fontSize: 14 }}>
+                <strong>Source:</strong> {dp.source_document_name} (rev {dp.referenced_revision}, p.{dp.source_page})
+                {dp.source_document_id && (
+                  <button className="pl-btn sm" style={{ marginLeft: 8 }} onClick={() => onOpenDoc(dp.source_document_id, dp.source_document_name, dp.source_page)}>
+                    <FileText size={11} /> View PDF
+                  </button>
+                )}
+              </div>
+              <div style={{ marginTop: 4 }}>{dp.community_consequence}</div>
+              <div className="pl-muted" style={{ fontSize: 14, marginTop: 2 }}>
+                <strong>Required action:</strong> {dp.outstanding_evidence}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       <div className="pl-card" style={{ marginBottom: 16 }}>
         <div className="pl-card-head">
           <h2>Documented & Extracted Conditions ({conditions.length})</h2>
-          <span className="pl-badge neutral">Lifecycle enforced in evaluation</span>
+
         </div>
         <div className="pl-table-wrap">
           <table className="pl-table">
@@ -71,12 +114,12 @@ export function ApprovalDnaView({ conditions, findings, staleDocs, busy = false,
                   <tr key={c.id}>
                     <td>
                       <span className="pl-mono" style={{ fontWeight: 700 }}>{c.id}</span>
-                      <div className="pl-muted" style={{ fontSize: 11 }}>{c.referenced_drawing || '—'} · {c.referenced_revision || '—'}</div>
-                      {c.property_key && <div className="pl-mono pl-muted" style={{ fontSize: 10.5 }}>{c.property_key}</div>}
+                      <div className="pl-muted" style={{ fontSize: 14 }}>{c.referenced_drawing || '—'} · {c.referenced_revision || '—'}</div>
+                      {c.property_key && <div className="pl-mono pl-muted" style={{ fontSize: 14 }}>{c.property_key}</div>}
                     </td>
                     <td>
                       <div className="pl-quote">{c.supporting_text}</div>
-                      <div className="pl-muted" style={{ fontSize: 11.5, marginTop: 4 }}>{c.assessment_summary}</div>
+                      <div className="pl-muted" style={{ fontSize: 14, marginTop: 4 }}>{c.assessment_summary}</div>
                       {isEditing && onUpdateCondition && (
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
                           <input className="pl-input" style={{ width: 170, padding: '4px 6px' }} value={editProp} onChange={e => setEditProp(e.target.value)} placeholder="property_key" />
@@ -118,7 +161,7 @@ export function ApprovalDnaView({ conditions, findings, staleDocs, busy = false,
                     </td>
                     <td>
                       <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                        <button className="pl-btn sm" onClick={() => onOpenDoc(c.source_document_id, c.source_document_name, c.source_page)}>
+                        <button className="pl-btn sm" disabled={!c.source_document_id||c.source_document_id==="MANUAL"} onClick={() => onOpenDoc(c.source_document_id, c.source_document_name, c.source_page)}>
                           <FileText size={12} /> p.{c.source_page}
                         </button>
                         {onUpdateCondition && (
@@ -157,11 +200,11 @@ export function ApprovalDnaView({ conditions, findings, staleDocs, busy = false,
         {findings.map(f => (
           <div key={f.id} style={{ padding: '12px 0', borderBottom: '1px solid var(--border)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-              <strong style={{ fontSize: 13.5 }}>{f.title}</strong>
+              <strong style={{ fontSize: 14 }}>{f.title}</strong>
               <span className={`pl-badge ${statusTone(f.verification_status)}`}>{statusLabel(f.verification_status)}</span>
             </div>
-            <p className="pl-muted" style={{ fontSize: 12.5, marginTop: 4 }}>{f.reason_for_reassessment}</p>
-            <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginTop: 6, fontSize: 12 }}>
+            <p className="pl-muted" style={{ fontSize: 14, marginTop: 4 }}>{f.reason_for_reassessment}</p>
+            <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginTop: 6, fontSize: 14 }}>
               <span><strong>Previous:</strong> <span className="pl-mono">{String(f.previous_observed_value)}</span></span>
               <span><strong>Current:</strong> <span className="pl-mono">{String(f.current_observed_value)}</span></span>
               <span><strong>Discipline:</strong> {f.discipline}</span>
@@ -174,7 +217,7 @@ export function ApprovalDnaView({ conditions, findings, staleDocs, busy = false,
             )}
           </div>
         ))}
-        {!findings.length && <p className="pl-muted">All active verified conditions are currently consistent with available evidence in this revision.</p>}
+        {!findings.length && <p className="pl-muted">No active findings recorded for this revision.</p>}
       </div>
 
       {staleDocs.length > 0 && (

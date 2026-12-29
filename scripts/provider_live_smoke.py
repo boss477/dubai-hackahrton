@@ -1,4 +1,4 @@
-"""Unified opt-in live provider smoke harness (Groq & Gemini, synthetic data only).
+"""Unified opt-in live provider smoke harness (Groq, Gemini & NVIDIA, synthetic data only).
 
 Modes:
   Mode A (default): Single Investigation Smoke — verifies the 7 single-run dimensions
@@ -13,6 +13,7 @@ and ZERO external model discovery.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import json
 import sqlite3
 import sys
@@ -27,6 +28,8 @@ from backend.agent import run_investigation  # noqa: E402
 from backend.agent_eval import M13B_EVAL_SCENARIOS, prepare_m13b_scenario_db  # noqa: E402
 from backend.ai_provider import (  # noqa: E402
     discover_gemini_models,
+    _invoke_llm,
+    provider_policy_scope,
     get_provider_info,
     investigation_budget_scope,
     live_inference_scope,
@@ -321,15 +324,66 @@ def evaluate_paired_adaptation(run_complete: dict, run_missing: dict, *, max_cal
     }
 
 
+def initial_nvidia_validation(max_calls: int = 15) -> dict:
+    """One shared ceiling across a probe, production investigation, and paired adaptation.
+    All project data are freshly constructed synthetic fixtures, never user uploads.
+    A failed probe or single-run quality check stops subsequent generation.
+    """
+    ceiling = min(15, max(0, max_calls))
+    report = {"provider": "nvidia", "max_external_calls": ceiling, "phases": {}, "full_agent_verification_passed": False}
+
+    def run_scenario(sid: str, goal: str | None, limit: int):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            with closing(sqlite3.connect(folder / "isolated.sqlite3")) as conn:
+                migrate(conn)
+                sc = prepare_m13b_scenario_db(conn, folder, sid)
+                if not sc["preconditions_verified"]:
+                    raise RuntimeError("Synthetic scenario precondition failed")
+                with investigation_budget_scope(max_calls=limit):
+                    return run_investigation(conn, PROJECT_ID, sc["revision_id"], goal or sc["goal"],
+                        execution_mode="model_assisted_multiturn", provider_override="nvidia",
+                        max_model_calls=limit)
+
+    with live_inference_scope(authorized=True), provider_policy_scope(provider_override="nvidia"), investigation_budget_scope(max_calls=ceiling, max_input_tokens=100000, max_output_tokens=30000) as outer:
+        with investigation_budget_scope(max_calls=1):
+            probe = _invoke_llm("Return only one JSON object.", 'Synthetic probe: return {"status":"ok"}', 512, True)
+        try:
+            valid = json.loads(probe.get("text") or "{}") == {"status": "ok"}
+        except (ValueError, TypeError):
+            valid = False
+        verified = bool(probe.get("ok") and valid and probe.get("inference_provenance") == "validated_live_inference")
+        report["phases"]["probe"] = {k: probe.get(k) for k in ("provider_status", "inference_provenance", "latency_ms", "input_tokens", "output_tokens", "total_tokens", "error_category", "http_status", "provider_error_summary", "provider_error_parameter", "provider_error_code", "request_id", "model", "requested_provider", "actual_provider")}
+        report["phases"]["probe"]["passed"] = verified
+        if verified and ceiling > 1:
+            run = run_scenario("C", None, 4)
+            quality = evaluate_live_smoke_dimensions(run, max_calls=4)
+            report["phases"]["single_investigation"] = quality
+            if quality.get("single_run_passed"):
+                complete = run_scenario("C", PAIRED_ADAPTATION_GOAL, 5)
+                # Do not expend the last budget after a failed real model run.
+                complete_quality = evaluate_live_smoke_dimensions(complete, max_calls=5)
+                if complete_quality.get("single_run_passed"):
+                    missing = run_scenario("D", PAIRED_ADAPTATION_GOAL, 5)
+                    paired = evaluate_paired_adaptation(complete, missing, max_calls=5)
+                    report["phases"]["paired_adaptation"] = paired
+                    report["full_agent_verification_passed"] = bool(paired.get("full_agent_verification_passed"))
+                else:
+                    report["phases"]["paired_complete_only"] = complete_quality
+        report["budget"] = outer.snapshot()
+    return report
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Unified opt-in live provider smoke harness.")
-    parser.add_argument("--provider", choices=("groq", "gemini"), required=True)
+    parser.add_argument("--provider", choices=("groq", "gemini", "nvidia"), required=True)
     parser.add_argument("--authorize-live", action="store_true")
     parser.add_argument("--multiturn", action="store_true")
     parser.add_argument("--paired-adaptation", action="store_true")
     parser.add_argument("--max-calls", type=int, default=4)
     parser.add_argument("--scenario", choices=sorted(M13B_EVAL_SCENARIOS.keys()), default="C")
     parser.add_argument("--discover-models", action="store_true")
+    parser.add_argument("--initial-validation", action="store_true", help="NVIDIA probe + single investigation + paired adaptation within one 15-call ceiling")
     args = parser.parse_args(argv)
 
     info = get_provider_info(provider_override=args.provider)
@@ -339,7 +393,7 @@ def main(argv: list[str] | None = None) -> int:
         "credential_available": bool((info.get("credentials_available") or {}).get(args.provider)),
         "status": info.get("status"),
         "authorize_live": bool(args.authorize_live),
-        "mode": "paired_adaptation" if args.paired_adaptation else "single_run_smoke",
+        "mode": "initial_validation" if args.initial_validation else "paired_adaptation" if args.paired_adaptation else "single_run_smoke",
         "max_calls": args.max_calls,
         "scenario": args.scenario,
     }
@@ -356,6 +410,15 @@ def main(argv: list[str] | None = None) -> int:
     if not summary["credential_available"]:
         print(json.dumps({"error": f"Missing credential for provider '{args.provider}'.", **summary}, indent=2))
         return 1
+
+    if args.initial_validation:
+        if args.provider != "nvidia":
+            parser.error("--initial-validation requires --provider nvidia")
+        report = initial_nvidia_validation(max_calls=args.max_calls)
+        print(json.dumps(report, indent=2))
+        if args.max_calls == 1:
+            return 0 if report["phases"]["probe"]["passed"] else 1
+        return 0 if report.get("full_agent_verification_passed") else 1
 
     if args.discover_models and args.provider == "gemini":
         with live_inference_scope(authorized=True), investigation_budget_scope(max_calls=1):

@@ -30,7 +30,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
-SHOT_DIR = ROOT / "docs" / "audit_screenshots"
+SHOT_DIR = Path(os.environ.get("PLOTLINE_SCREENSHOT_DIR", str(ROOT / "docs" / "audit_screenshots")))
 SHOT_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -100,6 +100,11 @@ def main() -> int:
 
                     # 1. Open app & baseline Al Safa REV-06
                     page.goto(base_url, wait_until="domcontentloaded", timeout=30000)
+                    page.wait_for_selector("button:has-text('Open Al Safa Residences')", timeout=20000)
+                    page.wait_for_selector(".project-preview svg[aria-label='Interactive site geometry drawing']", timeout=20000)
+                    page.screenshot(path=str(SHOT_DIR / "00_project_library.png"), full_page=True)
+                    page.click("button:has-text('Open Al Safa Residences')")
+                    page.click("nav button:has-text('Project Overview')")
                     page.wait_for_selector("h1:has-text('Al Safa Residences')", timeout=20000)
                     page.wait_for_selector("text=Deterministic Offline", timeout=10000)
                     page.screenshot(path=str(SHOT_DIR / "01_overview_baseline_1366x768.png"), full_page=True)
@@ -117,7 +122,11 @@ def main() -> int:
                     page.wait_for_selector("text=emergency: satisfied", timeout=15000)
                     page.click("button:has-text('PDF Diff Overlay')")
                     page.wait_for_selector("img[alt='PDF change overlay']", timeout=15000)
+                    page.wait_for_function("document.querySelector('img[alt=\"PDF change overlay\"]')?.naturalWidth > 0", timeout=15000)
                     page.screenshot(path=str(SHOT_DIR / "02_design_workspace.png"), full_page=True)
+                    page.click("button:has-text('Structured 2D Canvas')")
+                    page.evaluate("window.scrollTo(0,0)")
+                    page.screenshot(path=str(SHOT_DIR / "02_workspace_canvas_1366x768.png"))
 
                     # 4. Approval DNA & Community Impact
                     page.click("nav button:has-text('Approval DNA')")
@@ -126,6 +135,7 @@ def main() -> int:
 
                     page.click("nav button:has-text('Community Impact')")
                     page.wait_for_selector("text=Accessibility", timeout=15000)
+                    page.locator("#impact-accessibility details summary").click()
                     page.wait_for_selector("text=width evidence source", timeout=15000)
                     page.wait_for_selector("text=connectivity status", timeout=15000)
                     page.screenshot(path=str(SHOT_DIR / "04_community_impact.png"), full_page=True)
@@ -142,6 +152,11 @@ def main() -> int:
                     page.click("button:has-text('Run')")
                     page.wait_for_selector("text=w=7.5 m", timeout=15000)
                     page.screenshot(path=str(SHOT_DIR / "05_design_alternatives.png"), full_page=True)
+                    page.click("button:has-text('Restore Baseline')")
+                    assert float(page.locator("input[aria-label='Requested centre X']").input_value()) == 9.0
+                    assert float(page.locator("input[aria-label='Driveway width']").input_value()) == 6.0
+                    page.wait_for_selector("text=Requested X · not evaluated")
+
 
                     # 6. Coordination Centre: Scenario B blocked -> Scenario A confirm -> reinvestigate REV-07 stays resolved -> REV-08B reopens -> reload persists
                     page.click("nav button:has-text('Coordination Centre')")
@@ -151,7 +166,7 @@ def main() -> int:
                     page.click("button:has-text('Scenario A: Complete')")
                     page.wait_for_selector("text=Eligible for evidence-backed engineer confirmation", timeout=15000)
                     page.fill("textarea[placeholder*='review note']", "Verified complete response for V7 E2E.")
-                    page.check("input[type='checkbox']")
+                    page.get_by_label("I reviewed the supporting evidence and confirm this decision.").check()
                     page.click("button:has-text('Confirm Resolution')")
                     page.wait_for_selector(".pl-badge:has-text('Confirmed by engineer')", timeout=15000)
                     page.screenshot(path=str(SHOT_DIR / "06_coordination_centre.png"), full_page=True)
@@ -242,6 +257,8 @@ def main() -> int:
                     page.click("button:has-text('Compare revisions')")
                     page.wait_for_selector("text=insufficient_evidence", timeout=15000)
 
+                    # Switch to secondary JSON tab for existing structured JSON template/reconciliation checks
+                    page.click("button:has-text('Structured JSON (Secondary)')")
                     page.click("button:has-text('Load Starter Template (R01)')")
                     page.wait_for_selector("text=Loaded starter template JSON", timeout=10000)
                     page.click("button:has-text('Upload Baseline Revision')")
@@ -291,6 +308,8 @@ def main() -> int:
                     page.click("nav button:has-text('Design Workspace')")
                     if page.locator("button:has-text('Import Revision')").count() > 0:
                         page.click("button:has-text('Import Revision')")
+                    if page.locator("button:has-text('Structured JSON (Secondary)')").count() > 0:
+                        page.click("button:has-text('Structured JSON (Secondary)')")
                     page.wait_for_selector("textarea[placeholder*='site_geometry JSON']", timeout=15000)
                     page.fill(
                         "textarea[placeholder*='site_geometry JSON']",
@@ -308,6 +327,8 @@ def main() -> int:
                     page.click("button:has-text('Create Project')")
                     page.wait_for_selector("h1:has-text('Al Safa Notch E2E')", timeout=15000)
                     page.click("nav button:has-text('Design Workspace')")
+                    if page.locator("button:has-text('Structured JSON (Secondary)')").count() > 0:
+                        page.click("button:has-text('Structured JSON (Secondary)')")
                     page.wait_for_selector("textarea[placeholder*='site_geometry JSON']", timeout=15000)
                     notch_geom = _mk_base(9.0, 6.0)
                     notch_geom["accessible_route_branch"] = {
@@ -319,19 +340,82 @@ def main() -> int:
                     page.click("button:has-text('Upload Baseline Revision')")
                     page.wait_for_selector("text=established as baseline", timeout=15000)
                     page.click("nav button:has-text('Design Alternatives')")
-                    page.wait_for_selector("button:has-text('Generate 3 Feasible Candidates')", timeout=15000)
-                    page.click("button:has-text('Generate 3 Feasible Candidates')")
+                    page.wait_for_selector("button:has-text('Find a less disruptive driveway configuration')", timeout=15000)
+                    page.click("button:has-text('Find a less disruptive driveway configuration')")
                     page.wait_for_selector("text=0 feasible", timeout=15000)
                     page.wait_for_selector("text=Provisional Non-Worsening Options (NOT Verified Feasible)", timeout=15000)
 
-                    # 10. Switch back to Al Safa -> responsive viewports
+                    # 9B. M14 Custom Vector PDF Upload E2E (independent PDF generator, zero manual JSON!)
+                    from tests.test_pdf_vector_ingestion import make_independent_site_pdf as _mk_pdf
+                    pdf_base_path = Path(tmp_data) / "custom_base.pdf"
+                    pdf_rev_path = Path(tmp_data) / "custom_rev.pdf"
+                    pdf_base_path.write_bytes(_mk_pdf(driveway_cx_m=12.0, driveway_w_m=6.0, revision_note="Baseline plan."))
+                    pdf_rev_path.write_bytes(_mk_pdf(driveway_cx_m=22.0, driveway_w_m=6.0, revision_note="Minor internal bedroom modification."))
+                    page.click("button:has-text('New Project')")
+                    page.fill("input[placeholder*='Marina West']", "Custom PDF Site E2E")
+                    page.click("button:has-text('Create Project')")
+                    page.wait_for_selector("h1:has-text('Custom PDF Site E2E')", timeout=15000)
+                    page.click("nav button:has-text('Design Workspace')")
+                    page.wait_for_selector("input[aria-label='Upload vector PDF']", timeout=15000)
+                    page.fill("input[placeholder*='R01']", "PDF-R01")
+                    page.set_input_files("input[aria-label='Upload vector PDF']", str(pdf_base_path))
+                    page.click("button:has-text('Extract Vector Geometry')")
+                    page.wait_for_selector(".pl-badge:has-text('extracted_vector_geometry')", timeout=15000)
+                    page.click("button:has-text('Confirm & Save Revision')")
+                    page.wait_for_selector("text=Committed vector PDF revision PDF-R01", timeout=15000)
+                    if page.locator("button:has-text('Import Revision')").count() > 0:
+                        page.click("button:has-text('Import Revision')")
+                    page.fill("input[placeholder*='R01']", "PDF-R02")
+                    page.set_input_files("input[aria-label='Upload vector PDF']", str(pdf_rev_path))
+                    page.click("button:has-text('Extract Vector Geometry')")
+                    page.wait_for_selector(".pl-badge:has-text('extracted_vector_geometry')", timeout=15000)
+                    page.click("button:has-text('Confirm & Save Revision')")
+                    page.wait_for_selector("text=Committed vector PDF revision PDF-R02", timeout=15000)
+                    page.wait_for_selector(".pl-badge.purple:has-text('UNDECLARED')", timeout=15000)
+                    page.screenshot(path=str(SHOT_DIR / "10_custom_vector_pdf_e2e.png"), full_page=True)
+
+                    # 9C. M14.1 Actual seeded Al Safa PDF round-trip into a fresh custom project
+                    import sqlite3 as _sq
+                    conn_s = _sq.connect(Path(tmp_data) / "plotline.sqlite3")
+                    try:
+                        safa_r6_path = conn_s.execute("SELECT file_path FROM v2_documents WHERE project_id='PLT-DXB-ASR-001' AND drawing_id='A-101' AND revision_id='REV-06'").fetchone()[0]
+                        safa_r7_path = conn_s.execute("SELECT file_path FROM v2_documents WHERE project_id='PLT-DXB-ASR-001' AND drawing_id='A-101' AND revision_id='REV-07'").fetchone()[0]
+                    finally:
+                        conn_s.close()
+                    page.click("button:has-text('New Project')")
+                    page.fill("input[placeholder*='Marina West']", "Al Safa PDF RoundTrip")
+                    page.click("button:has-text('Create Project')")
+                    page.wait_for_selector("h1:has-text('Al Safa PDF RoundTrip')", timeout=15000)
+                    page.click("nav button:has-text('Design Workspace')")
+                    page.set_input_files("input[aria-label='Upload vector PDF']", safa_r6_path)
+                    page.click("button:has-text('Extract Vector Geometry')")
+                    page.wait_for_selector(".pl-badge:has-text('extracted_vector_geometry')", timeout=15000)
+                    page.fill("input[placeholder*='R01']", "RT-06")
+                    page.click("button:has-text('Confirm & Save Revision')")
+                    page.wait_for_selector("text=Committed vector PDF revision RT-06", timeout=15000)
+                    if page.locator("button:has-text('Import Revision')").count() > 0:
+                        page.click("button:has-text('Import Revision')")
+                    page.set_input_files("input[aria-label='Upload vector PDF']", safa_r7_path)
+                    page.click("button:has-text('Extract Vector Geometry')")
+                    page.wait_for_selector(".pl-badge:has-text('extracted_vector_geometry')", timeout=15000)
+                    page.fill("input[placeholder*='R01']", "RT-07")
+                    page.click("button:has-text('Confirm & Save Revision')")
+                    page.wait_for_selector("text=Committed vector PDF revision RT-07", timeout=15000)
+                    page.wait_for_selector("text=PLOT BOUNDARY · 60 m × 45 m", timeout=15000)
+                    page.wait_for_selector(".pl-badge.purple:has-text('UNDECLARED')", timeout=15000)
+                    page.screenshot(path=str(SHOT_DIR / "11_al_safa_pdf_roundtrip.png"), full_page=True)
+
+                    # 10. Switch back to Al Safa -> responsive viewports & zero horizontal overflow
                     page.select_option("select[aria-label='Select active project']", value="PLT-DXB-ASR-001")
                     page.click("nav button:has-text('Design Workspace')")
                     page.wait_for_selector("strong:has-text('REV-08B')", timeout=15000)
-                    for w, h in ((1440, 900), (1920, 1080)):
+                    for w, h in ((1366, 768), (1440, 900), (1920, 1080)):
                         page.set_viewport_size({"width": w, "height": h})
                         page.wait_for_timeout(200)
-                        page.screenshot(path=str(SHOT_DIR / f"overview_{w}x{h}.png"), full_page=False)
+                        overflow = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
+                        assert overflow <= 4, f"Horizontal overflow {overflow}px at {w}x{h}"
+                        page.evaluate("window.scrollTo(0,0)")
+                        page.screenshot(path=str(SHOT_DIR / f"workspace_{w}x{h}.png"), full_page=False)
 
                     browser.close()
             finally:

@@ -22,7 +22,7 @@ export function PdfEvidenceModal({
           <img src={v2DocPageImg(docId, page)} alt={`Source evidence ${docId} page ${page}`} style={{ width: '100%', display: 'block' }} />
         </div>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <span className="pl-muted" style={{ fontSize: 11.5 }}>Fictional demonstration document — not an official approval.</span>
+
           <a className="pl-btn sm primary" href={v2DocFileUrl(docId, page)} target="_blank" rel="noreferrer">
             Open PDF <ArrowUpRight size={13} />
           </a>

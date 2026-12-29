@@ -513,7 +513,7 @@ def evaluate_community_impact(
                 },
                 "affected_element_ids": ["EL-ACC-BRANCH"] if (not acc_continuous or not width_ok or width_contradiction or not calibration_ok) else [],
                 "evidence_limitations": [
-                    f"Threshold of {min_accessible_width_m:.1f} m is a configurable synthetic demonstration value, not an official Dubai requirement.",
+                    f"The {min_accessible_width_m:.1f} m threshold is a review assumption. Verify the applicable local requirement.",
                     width_info["reason"],
                 ] + ([] if entrance_supplied else ["pedestrian_entrance terminal not supplied; end-to-end verification incomplete."]),
                 "disclaimer": "Does not certify Universal Design Code compliance.",

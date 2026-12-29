@@ -161,6 +161,7 @@ def compare_site_geometries(
                 "discipline": discipline,
                 "change_type": "added",
                 "declared": declared,
+                "declaration_status": "declared" if declared else ("unable_to_establish" if not (stated_revision_note or "").strip() else "undeclared"),
                 "stated_revision_note": stated_revision_note,
                 "previous_value": {},
                 "current_value": {"bbox": g2_raw.get("bbox"), "center_x_m": g2_raw.get("center_x_m"), "width_m": g2_raw.get("width_m")} if isinstance(g2_raw, dict) else {},
@@ -185,6 +186,7 @@ def compare_site_geometries(
                 "discipline": discipline,
                 "change_type": "removed",
                 "declared": declared,
+                "declaration_status": "declared" if declared else ("unable_to_establish" if not (stated_revision_note or "").strip() else "undeclared"),
                 "stated_revision_note": stated_revision_note,
                 "previous_value": {"bbox": g1_raw.get("bbox"), "center_x_m": g1_raw.get("center_x_m"), "width_m": g1_raw.get("width_m")} if isinstance(g1_raw, dict) else {},
                 "current_value": {},
@@ -255,6 +257,7 @@ def compare_site_geometries(
             "discipline": discipline,
             "change_type": change_type,
             "declared": declared,
+            "declaration_status": "declared" if declared else ("unable_to_establish" if not (stated_revision_note or "").strip() else "undeclared"),
             "stated_revision_note": stated_revision_note,
             "previous_value": {"center_x_m": round(c1.x, 2), "center_y_m": round(c1.y, 2), "width_m": w1, "bbox": g1_raw.get("bbox"), "area_sqm": round(s1.area, 2)},
             "current_value": {"center_x_m": round(c2.x, 2), "center_y_m": round(c2.y, 2), "width_m": w2, "bbox": g2_raw.get("bbox"), "area_sqm": round(s2.area, 2)},
@@ -289,7 +292,7 @@ def compare_site_geometries(
     }
 
 
-def render_pdf_change_overlay(old_pdf_path: Path, new_pdf_path: Path, page_number: int = 1) -> tuple[bytes, dict[str, Any]]:
+def render_pdf_change_overlay(old_pdf_path: Path, new_pdf_path: Path, page_number: int = 1, revised_page: int | None = None, hide_text: bool = False) -> tuple[bytes, dict[str, Any]]:
     """Render color-coded visual diff PNG using PyMuPDF + OpenCV alignment check.
 
     Colors:
@@ -299,9 +302,10 @@ def render_pdf_change_overlay(old_pdf_path: Path, new_pdf_path: Path, page_numbe
     Returns (png_bytes, alignment_metadata).
     """
     with pymupdf.open(old_pdf_path) as old_doc, pymupdf.open(new_pdf_path) as new_doc:
-        if not 1 <= page_number <= min(len(old_doc), len(new_doc)):
+        revised_page = page_number if revised_page is None else revised_page
+        if not (1 <= page_number <= len(old_doc) and 1 <= revised_page <= len(new_doc)):
             raise ValueError("Selected page is not present in both PDFs.")
-        p_old, p_new = old_doc[page_number - 1], new_doc[page_number - 1]
+        p_old, p_new = old_doc[page_number - 1], new_doc[revised_page - 1]
         if abs(p_old.rect.width - p_new.rect.width) > 2 or abs(p_old.rect.height - p_new.rect.height) > 2:
             raise ValueError("Page dimensions differ — alignment unreliable; inspect sheets side by side.")
 
@@ -311,17 +315,36 @@ def render_pdf_change_overlay(old_pdf_path: Path, new_pdf_path: Path, page_numbe
         arr_old = np.frombuffer(pix_old.samples, dtype=np.uint8).reshape(pix_old.height, pix_old.width)
         arr_new = np.frombuffer(pix_new.samples, dtype=np.uint8).reshape(pix_new.height, pix_new.width)
 
-    # OpenCV phase correlation alignment check
-    f_old = np.float32(arr_old)
-    f_new = np.float32(arr_new)
-    (dx, dy), response = cv2.phaseCorrelate(f_old, f_new)
-    alignment_ok = abs(dx) < 8.0 and abs(dy) < 8.0 and response > 0.15
+        text_masks = []
+        for page, pixels in ((p_old,arr_old),(p_new,arr_new)):
+            mask = np.zeros_like(pixels)
+            for word in page.get_text("words"):
+                box = pymupdf.Rect(word[:4]) * page.rotation_matrix * pymupdf.Matrix(scale, scale)
+                cv2.rectangle(mask,(int(box.x0)-1,int(box.y0)-1),(int(box.x1)+1,int(box.y1)+1),255,-1)
+            text_masks.append(mask)
+    if arr_old.shape != arr_new.shape:
+        raise ValueError("Raster dimensions differ. Inspect the source pages side by side.")
+    (dx, dy), response = cv2.phaseCorrelate(np.float32(255-arr_old),np.float32(255-arr_new))
+    alignment_ok = abs(dx)<8 and abs(dy)<8 and response>0.15
+    corrected = False
+    if response>0.5 and 1 <= max(abs(dx),abs(dy)) <= 40:
+        transform=np.float32([[1,0,-round(dx)],[0,1,-round(dy)]])
+        candidate=cv2.warpAffine(arr_new,transform,(arr_old.shape[1],arr_old.shape[0]),borderValue=255)
+        if cv2.norm(candidate,arr_old,cv2.NORM_L1)<0.65*cv2.norm(arr_new,arr_old,cv2.NORM_L1):
+            arr_new=candidate
+            text_masks[1]=cv2.warpAffine(text_masks[1],transform,(arr_old.shape[1],arr_old.shape[0]))
+            corrected=True
+            alignment_ok=True
 
     # Compute pixel masks (darker ink = lower grayscale value)
     removed_mask = (arr_old < 210) & (arr_new > 230)
     added_mask = (arr_new < 210) & (arr_old > 230)
 
     # Build RGB composite over muted background of revised sheet
+    if hide_text:
+        keep = (text_masks[0] | text_masks[1]) == 0
+        removed_mask &= keep
+        added_mask &= keep
     base = np.stack([arr_new, arr_new, arr_new], axis=-1).astype(np.float32)
     base = np.clip(base * 0.88 + 30.0, 0, 255).astype(np.uint8)
     base[removed_mask] = [214, 48, 49]   # Red — removed geometry
@@ -344,7 +367,7 @@ def render_pdf_change_overlay(old_pdf_path: Path, new_pdf_path: Path, page_numbe
     img.save(buf, format="PNG")
 
     meta = {
-        "alignment_status": "aligned" if alignment_ok else "manual_review_required",
+        "alignment_status": "translation_adjusted_check_originals" if corrected else "aligned" if alignment_ok else "manual_review_required",
         "shift_dx_px": round(float(dx), 2),
         "shift_dy_px": round(float(dy), 2),
         "correlation_response": round(float(response), 3),

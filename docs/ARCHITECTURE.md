@@ -2,30 +2,16 @@
 
 ## Overview
 
-Plotline is a local-first engineering coordination platform combining deterministic computational geometry, persistent version-aware project memory, document/OCR extraction, and a tool-using autonomous AI agent.
+### Plotline 2 runtime
 
-```text
-Frontend (React 19 + TypeScript + Vite)
-  ├── Architectural Workspace (8 views + interactive 2D SVG canvas)
-  ├── Legacy V1 Review Workspace (preserved)
-  └── /api & /api/v2
-Backend (FastAPI + SQLite)
-  ├── app.py                V1 endpoints + static frontend + V2 router mount
-  ├── v2_router.py          V2 REST API (/api/v2/*)
-  ├── schemas.py            Shared Pydantic v2 contracts (23 entities)
-  ├── migrations.py         Additive SQLite schema migrations
-  ├── synthetic_project.py  Al Safa Residences (60m×45m, 28 vector PDFs)
-  ├── memory_graph.py       NetworkX MultiDiGraph + SQLite provenance persistence
-  ├── change_detector.py    PyMuPDF + OpenCV alignment + Shapely diff + OCR
-  ├── approval_dna.py       Condition evaluation & reassessment engine
-  ├── community_impact.py   5-domain societal impact & route continuity engine
-  ├── reverse_design.py     Constrained frontage search & isolated scenarios
-  ├── ai_provider.py        Provider-independent LLM interface + injection guard
-  ├── regulatory.py         Curated Dubai regulatory reference registry
-  ├── agent.py              Bounded 22-tool autonomous coordination agent
-  ├── plotbench_data.py     Isolated ground-truth benchmark cases (44 cases)
-  └── plotbench.py          Reproducible evaluation runner & report generator
-```
+The launcher serves the compiled React application and FastAPI from one loopback origin. The React entry point handles URL hash navigation. Project.tsx coordinates project data, job polling and revisions. Records.tsx contains manual review records, visual sheet comparison and exports. ProjectLibrary.tsx loads summaries and lazy previews.
+
+Startup adds project_visibility and project_records to SQLite. Existing sample records are excluded from the normal project list. The fixture runner explicitly opts into isolated engineering test data. Soft deletion retains source files and database records. The file and preview handlers check project visibility. These local controls do not provide multi-user authentication.
+
+Sheet previews are separate from vector extraction. Requirements entered through the register create a manual condition. A confirmed requirement is an engineer's statement and does not verify geometry. Local review jobs retain actual tool events. External model inference remains unverified.
+
+### Earlier implementation notes
+
 
 ## Information Governance
 
