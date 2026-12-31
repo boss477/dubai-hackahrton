@@ -26,7 +26,11 @@ import { ReviewReport } from './features/ReviewReport';
 import type { InvestigationJob } from './features/InvestigationProgress';
 import './workspace.css';
 import {Register, Sheets, Downloads} from './Records';
+import {useLang} from './i18n';
+import {CopilotChat} from './components/CopilotChat';
+import {ImageAndCloudTools} from './components/ImageAndCloudTools';
 export function Project({id,tab,setTab}:{id:string;tab:string;setTab:(s:string)=>void}) {
+const {lang,setLang}=useLang();
 const activeProjectId=id;
 
 const alive=useRef(true);
@@ -77,7 +81,12 @@ const failed=<T,>(name:string,value:T)=>(e:Error)=>{failures.push(name+' unavail
     setMemory(mem);
     setRegulatory(reg);
     setScenario(scns.find(s => s.base_revision_id === ws.active_revision?.id) ?? null);
-    setError(failures.join(' · '));
+    const missingProject = failures.some(f => f.includes('not found'));
+    setError(
+      missingProject
+        ? `Project '${pid}' was not found on this serverless instance. Connect Vercel Blob (BLOB_READ_WRITE_TOKEN) in Vercel Dashboard → Storage → Blob and redeploy for persistent cloud storage.`
+        : failures.join(' · '),
+    );
   }
 
   useEffect(() => {
@@ -132,7 +141,16 @@ const failed=<T,>(name:string,value:T)=>(e:Error)=>{failures.push(name+' unavail
 const [question,ask]=useState('')
 const [localModel,enableModel]=useState(false)
 const [cloud,setCloud]=useState('')
-const providers=['groq','gemini','nvidia'].filter(name=>workspace?.ai_provider.authorized_providers?.includes(name))
+const [keyProvider,setKeyProvider]=useState<'deepseek'|'groq'|'gemini'>('deepseek')
+const [sessionKey,setSessionKey]=useState('')
+const [sessionModel,setSessionModel]=useState('deepseek-chat')
+const providerModels:Record<'deepseek'|'groq'|'gemini',string[]>={
+  deepseek:['deepseek-chat','deepseek-reasoner'],
+  groq:['openai/gpt-oss-120b','llama-3.3-70b-versatile'],
+  gemini:['gemini-2.5-flash','gemini-2.5-pro'],
+}
+const allCloudOptions=['deepseek','groq','gemini','nvidia']
+const providers=allCloudOptions.filter(name=>['deepseek','groq','gemini'].includes(name)||workspace?.ai_provider.authorized_providers?.includes(name))
 const runReview=(goal?:string)=>void act(async()=>{
  if(cloud)setCloud('')
  const created=await api<InvestigationJob>('/api/v2/projects/'+id+'/agent/jobs',jsonPost({
@@ -142,14 +160,25 @@ const runReview=(goal?:string)=>void act(async()=>{
  setJob(created)
  await pollJob(id,created.id)
 })
+const saveSessionKey=()=>void act(async()=>{
+ await api('/api/v2/ai/runtime-key',jsonPost({provider:keyProvider,api_key:sessionKey.trim(),model:sessionModel}))
+ setSessionKey('')
+ await refreshAll(activeProjectId)
+ setNotice(`${keyProvider.toUpperCase()} (${sessionModel}) session key configured in memory only.`)
+})
+const clearSessionKey=(prov?:string)=>void act(async()=>{
+ await api('/api/v2/ai/runtime-key'+(prov?'?provider='+prov:''),{method:'DELETE'})
+ await refreshAll(activeProjectId)
+ setNotice(prov?`${prov.toUpperCase()} session key cleared.`:'All cloud session keys cleared. Back to air-gapped local mode.')
+})
     const modelOptions=<>
-{providers.length>0&&<div className="review-choice">
+<div className="review-choice">
 <label>Run this review with <select value={cloud} onChange={e=>{enableModel(false);setCloud(e.target.value)}}>
 <option value="">Local checks</option>
-{providers.map(name=><option key={name} value={name} disabled={!workspace?.ai_provider.credentials_available?.[name]}>{name==='groq'?'Groq':name==='gemini'?'Gemini':'NVIDIA'}{!workspace?.ai_provider.credentials_available?.[name]?' (key missing)':''}</option>)}
+{providers.map(name=><option key={name} value={name} disabled={!workspace?.ai_provider.credentials_available?.[name]}>{name==='deepseek'?'DeepSeek':name==='groq'?'Groq':name==='gemini'?'Gemini':'NVIDIA'}{!workspace?.ai_provider.credentials_available?.[name]?' (configure in Settings)':''}</option>)}
 </select></label>
-{cloud?<p>Running this review shares your question and review context, including extracted text, with {cloud}. Up to six requests. Applies once.</p>:<p>Local checks only. No data leaves Plotline.</p>}
-</div>}
+{cloud?<p>Shares your question and extracted project text with {cloud} for this review only (up to six requests).</p>:<p>Local checks only. No project data leaves this device.</p>}
+</div>
 {workspace?.ai_provider.authorized_providers?.includes('ollama')&&<label><input type="checkbox" disabled={!!cloud} checked={localModel} onChange={e=>enableModel(e.target.checked)}/> Use local Ollama</label>}
 </>
 return <div className={'view-'+tab}>
@@ -176,11 +205,69 @@ return <div className={'view-'+tab}>
 {['queued','running'].includes(job.status)&&<button className="pl-btn" onClick={()=>void api('/api/v2/projects/'+id+'/agent/jobs/'+job.id+'/cancel',{method:'POST'}).catch(e=>setError(String(e)))}>Cancel review</button>}</>}
 {agentRuns.filter(r=>r.revision_id===workspace.active_revision?.id).slice(0,1).map(run=><div key={run.id}><strong>{run.goal}</strong><p>{run.final_assessment?.outcome}</p><details><summary>Review steps</summary>{run.steps.map(step=><p key={step.step}>{step.summary}</p>)}</details><button className="pl-btn" onClick={()=>setTab('workspace')}>Inspect drawings</button></div>)}</details>}
 {tab==='overview' && <OverviewView workspace={workspace} onNavigate={setTab} changes={changes}/>}
-{tab==='workspace' && <Sheets id={id} onRefresh={()=>void act(()=>refreshAll())}/>}
+{tab==='workspace' && <><Sheets id={id} onRefresh={()=>void act(()=>refreshAll())}/><ImageAndCloudTools projectId={id}/></>}
+{workspace && <CopilotChat workspace={workspace} onOpenDoc={(docId, title, page = 1) => setPdfModal({ id: docId, title, page })} />}
 {tab==='coordination' && <Register id={id} kind="issue"/>}
 {tab==='dna' && <Register key={conditions.map(c=>c.id+':'+c.verification_state).join(',')} id={id} kind="requirement"  onSaved={()=>void act(()=>refreshAll())}/>}
 
-{tab==='settings' && <section className="pl-card"><h1>Analysis settings</h1><p>Engineering checks run locally. {providers.length?'Available in Ask Plotline: '+providers.filter(p=>workspace.ai_provider.credentials_available?.[p]).join(', '):'External inference is disabled.'}</p><p>Provider status · {workspace.ai_provider.status?.replaceAll('_',' ')}</p></section>}
+{tab==='settings' && <>
+<section className="pl-card">
+  <div className="pl-card-head">
+    <h1>Interface language</h1>
+    <span className="pl-badge ok no-translate">{lang==='ar'?'العربية (دبي · RTL)':'English (EN · LTR)'}</span>
+  </div>
+  <p>Choose English or Arabic (UAE / Dubai) for the entire workspace. Switching to Arabic enables right-to-left (RTL) layout.</p>
+  <div style={{display:'flex',gap:10,flexWrap:'wrap',marginTop:14}}>
+    <button type="button" className={`pl-btn no-translate ${lang==='en'?'primary':''}`} aria-pressed={lang==='en'} onClick={()=>setLang('en')}>
+      English (EN)
+    </button>
+    <button type="button" className={`pl-btn no-translate ${lang==='ar'?'primary':''}`} aria-pressed={lang==='ar'} onClick={()=>setLang('ar')}>
+      العربية (الإمارات / دبي)
+    </button>
+  </div>
+</section>
+<section className="pl-card">
+  <div className="pl-card-head">
+    <h2>Analysis settings</h2>
+    <span className={`pl-badge ${['deepseek','groq','gemini'].some(p=>workspace.ai_provider.credentials_available?.[p]) ? 'ok' : 'neutral'}`}>
+      {['deepseek','groq','gemini'].some(p=>workspace.ai_provider.credentials_available?.[p])
+        ? 'Configured: ' + ['deepseek','groq','gemini'].filter(p=>workspace.ai_provider.credentials_available?.[p]).map(p=>p==='deepseek'?'DeepSeek':p==='groq'?'Groq':'Gemini').join(', ')
+        : 'Local checks only'}
+    </span>
+  </div>
+  <p>Geometry comparisons, utility overlap checks, and resolution rules run locally by default. Optional cloud models (DeepSeek, Groq, Gemini) are selected per review in Ask Plotline.</p>
+  <div style={{marginTop:18,padding:16,background:'var(--surface-alt)',border:'1px solid var(--border)',borderRadius:8}}>
+    <h3 style={{marginTop:0}}>Model provider keys (session only)</h3>
+    <p className="pl-muted" style={{fontSize:14}}>Held in memory only — never written to disk. Cleared when the server stops or when you click Clear.</p>
+    <div style={{display:'flex',gap:10,flexWrap:'wrap',alignItems:'end'}}>
+      <label style={{flex:'0 1 170px',margin:0}}>Provider
+        <select className="pl-select" value={keyProvider} onChange={e=>{const p=e.target.value as 'deepseek'|'groq'|'gemini';setKeyProvider(p);setSessionModel(providerModels[p][0])}}>
+          <option value="deepseek">DeepSeek</option>
+          <option value="groq">Groq</option>
+          <option value="gemini">Gemini</option>
+        </select>
+      </label>
+      <label style={{flex:'1 1 240px',margin:0}}>API key
+        <input type="password" className="pl-input" placeholder={keyProvider==='gemini'?'AIza...':keyProvider==='groq'?'gsk_...':'sk-...'} value={sessionKey} onChange={e=>setSessionKey(e.target.value)}/>
+      </label>
+      <label style={{flex:'0 1 220px',margin:0}}>Model
+        <select className="pl-select" value={sessionModel} onChange={e=>setSessionModel(e.target.value)}>
+          {providerModels[keyProvider].map(m=><option key={m} value={m}>{m}</option>)}
+        </select>
+      </label>
+      <button className="pl-btn primary" disabled={busy||!sessionKey.trim()} onClick={saveSessionKey}>Save key</button>
+      {workspace.ai_provider.credentials_available?.[keyProvider] && <button className="pl-btn" disabled={busy} onClick={()=>clearSessionKey(keyProvider)}>Clear {keyProvider==='deepseek'?'DeepSeek':keyProvider==='groq'?'Groq':'Gemini'}</button>}
+    </div>
+    <div style={{display:'flex',gap:8,flexWrap:'wrap',marginTop:12}}>
+      {(['deepseek','groq','gemini'] as const).map(p=>(
+        <span key={p} className={`pl-badge ${workspace.ai_provider.credentials_available?.[p]?'ok':'neutral'}`}>
+          {p==='deepseek'?'DeepSeek':p==='groq'?'Groq':'Gemini'}: {workspace.ai_provider.credentials_available?.[p]?'Ready':'Not set'}
+        </span>
+      ))}
+    </div>
+  </div>
+</section>
+</>}
               {tab === 'workspace' && (
                 <DesignWorkspaceView
                   key={workspace.project.id}

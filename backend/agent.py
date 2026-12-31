@@ -238,7 +238,7 @@ from .memory_graph import EngineeringMemoryGraph
 from .reverse_design import generate_alternatives, parse_nl_request
 
 MAX_STEPS = 14
-MAX_DURATION_S = 30.0
+MAX_DURATION_S = 180.0
 MAX_REPEATED_FAILURES = 2
 MAX_TRANSIENT_RETRIES_PER_TOOL = 1
 MAX_MODEL_DECISION_TURNS = 12

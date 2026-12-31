@@ -1,8 +1,10 @@
 import {Comparison} from '../Comparison'
 import { useEffect, useState } from 'react';
-import { Bot, Eye, Layers, AlertTriangle, CheckCircle2, LoaderCircle, Upload, Download } from 'lucide-react';
+import { Bot, Eye, Layers, AlertTriangle, CheckCircle2, LoaderCircle, Upload, Download, Box, Radar } from 'lucide-react';
 import type { V2Workspace, ChangesResponse, AgentRun } from '../types';
 import { SiteCanvas, drivewayDimensions } from '../components/SiteCanvas';
+import { Site3DView } from '../components/Site3DView';
+import { NeighborRadarView } from '../components/NeighborRadarView';
 import { api, jsonPost } from '../api';
 import { InvestigationProgress, type InvestigationJob } from '../features/InvestigationProgress';
 
@@ -38,7 +40,7 @@ interface Props {
 export function DesignWorkspaceView({
   workspace, changes, agentRuns, busy, job, onCancelJob, onRefresh, onActivateRevision, modelOptions, onRunAgent, onResumeAgent, onOpenDoc, onUploadRevision, onPromoteDraft, onDiscardDraft,
 }: Props) {
-  const [viewMode, setViewMode] = useState<'canvas' | 'overlay' | 'sidebyside'>('canvas');
+  const [viewMode, setViewMode] = useState<'canvas' | '3d' | 'radar' | 'overlay' | 'sidebyside'>('canvas');
   const [inspectorWidth, resizeInspector] = useState(29);
   const [focusDrawing, setFocusDrawing] = useState(false);
   const [changeFilter, setChangeFilter] = useState<'all' | 'undeclared' | 'declared'>('all');
@@ -572,8 +574,10 @@ const [panel,setPanel]=useState('Changes');
       )}
 
       {/* View mode switcher */}
-      <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
         <button className={`pl-btn sm ${viewMode === 'canvas' ? 'primary' : ''}`} onClick={() => setViewMode('canvas')}><Layers size={13} /> Geometry</button>
+        <button className={`pl-btn sm ${viewMode === '3d' ? 'primary' : ''}`} onClick={() => setViewMode('3d')}><Box size={13} /> 3D Site &amp; Utilities</button>
+        <button className={`pl-btn sm ${viewMode === 'radar' ? 'primary' : ''}`} onClick={() => setViewMode('radar')}><Radar size={13} /> Neighbor Radar</button>
         <button className={`pl-btn sm ${viewMode === 'overlay' ? 'primary' : ''}`} onClick={() => setViewMode('overlay')}><Eye size={13} /> Differences</button>
         <button className={`pl-btn sm ${viewMode === 'sidebyside' ? 'primary' : ''}`} onClick={() => setViewMode('sidebyside')}>Side by side</button>
         {!focusDrawing && <label className="resizeInspector">Inspector width <input type="range" min="24" max="48" value={inspectorWidth} onChange={event=>resizeInspector(Number(event.target.value))}/></label>}
@@ -591,7 +595,19 @@ const [panel,setPanel]=useState('Changes');
               selectedElementId={selectedEl}
             />
           )}
-          {viewMode!=='canvas'&&<Comparison key={[viewMode,baseRev.id,activeRev.id].join(':')} left={baselineDoc} right={activeDoc} overlay={viewMode==='overlay'} open={onOpenDoc}/>}
+          {viewMode === '3d' && (
+            <Site3DView
+              projectId={workspace.project.id}
+              revisionId={activeRev.id}
+              siteGeometry={activeRev.site_geometry}
+              baselineGeometry={baseRev.site_geometry}
+              undeclaredDriveway={Boolean(changes?.changes?.some(c => !c.declared && c.element_id === "EL-DRIVEWAY"))}
+            />
+          )}
+          {viewMode === 'radar' && (
+            <NeighborRadarView projectId={workspace.project.id} revisionId={activeRev.id} />
+          )}
+          {(viewMode === 'overlay' || viewMode === 'sidebyside') && <Comparison key={[viewMode,baseRev.id,activeRev.id].join(':')} left={baselineDoc} right={activeDoc} overlay={viewMode==='overlay'} open={onOpenDoc}/>}
         </div>
         {/* Right inspector panel */}
         <div className="workspace-inspector" hidden={focusDrawing}>
@@ -644,7 +660,7 @@ const [panel,setPanel]=useState('Changes');
               (latestRun.investigation_trace?.actual_provider || latestRun.provider) + (latestRun.final_model_synthesis_accepted
                 ? ' · Verified model summary' : (latestRun.model_selected_validated_tools||0)>0
                 ? ' · Model selected checks, local summary' : ' · Response received, local findings only') :
-              ['nvidia','groq','gemini'].includes(latestRun.investigation_trace?.requested_provider||latestRun.provider) ? 'No verified provider response. Local findings only.' : 'Local checks'} · {activeRev.revision_code}</p>
+              ['deepseek','nvidia','groq','gemini'].includes(latestRun.investigation_trace?.requested_provider||latestRun.provider) ? 'No verified provider response. Local findings only.' : 'Local checks'} · {activeRev.revision_code}</p>
             <details><summary>Review question</summary><p>{latestRun.goal}</p></details>
             {priorities.length>0 && <ul>{priorities.map(priority=><li key={priority}>{priority}</li>)}</ul>}
             {(changes?.changes||[]).slice(0,3).map(c=><p key={c.id}>{c.element_name}{typeof c.delta_m==='number'?' moved '+c.delta_m.toFixed(1)+' m':' changed'}. {c.declared?'Listed in the revision note.':'Missing from the revision note.'}</p>)}

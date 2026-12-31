@@ -19,7 +19,13 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .agent import run_investigation
-from .ai_provider import draft_clarification_message, get_provider_info, interpret_authority_response_text
+from .ai_provider import (
+    clear_runtime_provider_key,
+    draft_clarification_message,
+    get_provider_info,
+    interpret_authority_response_text,
+    set_runtime_provider_key,
+)
 from .approval_dna import evaluate_conditions_for_revision
 from .change_detector import compare_site_geometries, render_pdf_change_overlay
 from .community_impact import evaluate_community_impact
@@ -762,7 +768,7 @@ def apply_scenario(project_id: str, scenario_id: str, body: ApplyScenarioBody):
 
 class InvestigateBody(BaseModel):
     authorize_nvidia: bool = False
-    share_with: Literal["groq","gemini","nvidia"] | None = None
+    share_with: Literal["deepseek","groq","gemini","nvidia"] | None = None
     goal: str = "Investigate design changes, reassess Approval DNA conditions, evaluate societal impacts, and prepare coordination tasks."
     execution_mode: Literal["offline_deterministic", "model_assisted_multiturn", "legacy_single_plan"] | None = None
     use_multiturn_loop: bool | None = None
@@ -814,7 +820,7 @@ def agent_start_offline_job(project_id: str, body: InvestigateBody):
     from .ai_provider import _get_config, DEFAULT_PROVIDER_BASE_URLS
     assisted = body.execution_mode == "model_assisted_multiturn"
     if assisted:
-        if body.provider not in ("ollama","nvidia","groq","gemini"):
+        if body.provider not in ("ollama","deepseek","nvidia","groq","gemini"):
             raise HTTPException(422,"Choose a supported model.")
         if body.provider!="ollama" and body.share_with!=body.provider and not (
             body.provider=="nvidia" and body.authorize_nvidia and not body.share_with
@@ -845,7 +851,7 @@ def agent_start_offline_job(project_id: str, body: InvestigateBody):
             if current["active_revision_id"] != revision_id:
                 raise RuntimeError("Active revision changed before job execution.")
             def investigate(*args, **kwargs):
-                if body.provider in ("groq","gemini","nvidia"):
+                if body.provider in ("deepseek","groq","gemini","nvidia"):
                     from .ai_provider import live_inference_scope, investigation_budget_scope
                     with live_inference_scope(authorized=True), investigation_budget_scope(max_calls=kwargs["max_model_calls"]):
                         return run_investigation(*args, **kwargs)
@@ -2303,3 +2309,862 @@ def supporting_file(project_id: str, file: UploadFile):
         path.unlink(missing_ok=True)
         raise
     return {"id":did,"name":name,"excerpt":excerpt,"candidates":candidates}
+
+
+# ---------------------------------------------------------------------------
+# Plotline Gov-Grade Extensions: DeepSeek Runtime Key, One-Click Dubai Demo,
+# Road-Frontage Heat Strip, SHA-256 Pre-Submission Passport & Neighbor Radar
+# ---------------------------------------------------------------------------
+
+
+class RuntimeProviderKeyBody(BaseModel):
+    provider: Literal["deepseek", "groq", "gemini", "nvidia", "openai_compatible"] = "deepseek"
+    api_key: str = Field(default="", max_length=256)
+    model: str | None = Field(default=None, max_length=120)
+
+
+@router.post("/ai/runtime-key")
+def configure_runtime_provider_key(body: RuntimeProviderKeyBody):
+    """Store an optional in-memory-only session API key (never written to disk)."""
+    res = set_runtime_provider_key(body.provider, body.api_key, body.model)
+    info = get_provider_info()
+    return {
+        **res,
+        "credentials_available": info.get("credentials_available", {}),
+        "authorized_providers": info.get("authorized_providers", []),
+        "sovereignty_mode": "cloud_opt_in_available" if any(info.get("credentials_available", {}).values()) else "air_gapped_local",
+        "persistence": "session_memory_only_never_written_to_disk",
+    }
+
+
+@router.delete("/ai/runtime-key")
+def remove_runtime_provider_key(provider: str | None = Query(default=None)):
+    clear_runtime_provider_key(provider)
+    info = get_provider_info()
+    return {
+        "cleared": provider or "all",
+        "credentials_available": info.get("credentials_available", {}),
+        "authorized_providers": info.get("authorized_providers", []),
+    }
+
+
+@router.post("/projects/sample-dubai-pack", status_code=201)
+def launch_dubai_sample_pack():
+    """Explicit user-triggered creation of the fictional Dubai Al Safa Residences demo pack."""
+    with _db_write() as db:
+        pid = seed_al_safa_project(db, _data_dir())
+        # Make visible in the normal library only when explicitly launched by the user,
+        # and activate REV-07 so the undeclared driveway shift + RTA/DEWA conflicts appear immediately.
+        db.execute("DELETE FROM project_visibility WHERE project_id=?", (pid,))
+        db.execute(
+            "UPDATE v2_projects SET is_demo=0, is_synthetic=0, active_revision_id='REV-07', updated_at=? WHERE id=?",
+            (_now(), pid),
+        )
+        # Ensure REV-07 conditions/findings are freshly evaluated
+        rev7 = db.execute("SELECT * FROM v2_revisions WHERE project_id=? AND id='REV-07'", (pid,)).fetchone()
+        base = db.execute("SELECT * FROM v2_revisions WHERE project_id=? AND is_baseline=1", (pid,)).fetchone()
+        if rev7 and base:
+            rev7_geom = json.loads(rev7["site_geometry"] or "{}")
+            base_geom = json.loads(base["site_geometry"] or "{}")
+            evaluate_conditions_for_revision(db, pid, "REV-07", rev7_geom, base_geom)
+        return {
+            "id": pid,
+            "active_revision_id": "REV-07",
+            "fictional_notice": FICTIONAL_BANNER,
+        }
+
+
+def _shape_from_geojson(geom: Any):
+    if not isinstance(geom, dict) or not geom.get("type") or "coordinates" not in geom:
+        return None
+    try:
+        from shapely.geometry import shape as shapely_shape
+        shp = shapely_shape({"type": geom["type"], "coordinates": geom["coordinates"]})
+        return None if shp.is_empty else shp
+    except Exception:
+        return None
+
+
+def _bounds_from_geojson(geom: Any) -> tuple[float, float, float, float] | None:
+    shp = _shape_from_geojson(geom)
+    if shp is None:
+        return None
+    min_x, min_y, max_x, max_y = shp.bounds
+    return (float(min_x), float(min_y), float(max_x), float(max_y))
+
+
+@router.get("/projects/{project_id}/frontage-heatmap")
+def get_frontage_heatmap(project_id: str, width_m: float = Query(default=6.0, ge=3.0, le=12.0), step_m: float = Query(default=2.0, ge=1.0, le=5.0)):
+    """Sweep candidate driveway positions along the plot's road frontage and return conflict zones."""
+    with _db() as db:
+        proj = _require_project(db, project_id)
+        rev_id = proj["active_revision_id"]
+        if not rev_id:
+            return {"project_id": project_id, "revision_id": None, "zones": [], "recommended_center_x_m": None}
+        rev = db.execute("SELECT * FROM v2_revisions WHERE project_id=? AND id=?", (project_id, rev_id)).fetchone()
+        if not rev:
+            raise HTTPException(404, "Active revision not found.")
+        geom = json.loads(rev["site_geometry"] or "{}")
+
+    pb = _bounds_from_geojson(geom.get("plot_boundary"))
+    if not pb:
+        return {"project_id": project_id, "revision_id": rev_id, "zones": [], "recommended_center_x_m": None, "note": "Plot boundary missing."}
+
+    min_x, min_y, max_x, max_y = pb
+    half_w = width_m / 2.0
+    check_layers = [
+        ("water_corridor", "DEWA Water (DN300)", "DEWA"),
+        ("electrical_corridor", "DEWA 11kV Cable", "DEWA"),
+        ("accessible_route_branch", "Accessible Route", "DM Accessibility"),
+        ("pedestrian_crossing", "Pedestrian Crossing", "RTA"),
+        ("emergency_corridor", "Emergency Corridor", "Civil Defence"),
+    ]
+    parsed_layers = []
+    for key, label, auth in check_layers:
+        shp = _shape_from_geojson(geom.get(key))
+        if shp is not None:
+            parsed_layers.append((key, label, auth, shp))
+
+    zones: list[dict[str, Any]] = []
+    x = round(min_x + half_w + 1.0, 2)
+    end_x = round(max_x - half_w - 1.0, 2)
+    best_clear_x: float | None = None
+    best_clear_dist = -1.0
+
+    from shapely.geometry import box as shapely_box
+
+    while x <= end_x + 1e-6:
+        cand_shp = shapely_box(x - half_w, min_y - 3.0, x + half_w, min_y + 12.0)
+        conflicts: list[str] = []
+        authorities: set[str] = set()
+        min_clearance = 999.0
+        if cand_shp is not None:
+            for key, label, auth, layer_shp in parsed_layers:
+                dist = float(cand_shp.distance(layer_shp))
+                min_clearance = min(min_clearance, dist)
+                if cand_shp.intersects(layer_shp) and cand_shp.intersection(layer_shp).area > 0.05:
+                    conflicts.append(label)
+                    authorities.add(auth)
+                elif dist < 1.5:
+                    authorities.add(auth)
+        if conflicts:
+            status = "conflict"
+        elif authorities:
+            status = "review_required"
+        else:
+            status = "clear"
+            if min_clearance > best_clear_dist:
+                best_clear_dist = min_clearance
+                best_clear_x = x
+        zones.append({
+            "center_x_m": round(x, 2),
+            "width_m": width_m,
+            "status": status,
+            "conflicts": conflicts,
+            "authorities": sorted(authorities),
+            "min_clearance_m": round(min_clearance, 2) if min_clearance < 999.0 else None,
+        })
+        x = round(x + step_m, 2)
+
+    return {
+        "project_id": project_id,
+        "revision_id": rev_id,
+        "plot_bounds": {"min_x": min_x, "min_y": min_y, "max_x": max_x, "max_y": max_y},
+        "width_m": width_m,
+        "step_m": step_m,
+        "zones": zones,
+        "clear_count": sum(1 for z in zones if z["status"] == "clear"),
+        "review_count": sum(1 for z in zones if z["status"] == "review_required"),
+        "conflict_count": sum(1 for z in zones if z["status"] == "conflict"),
+        "recommended_center_x_m": best_clear_x,
+        "disclaimer": "Preliminary 2D geometric sweep. Subsurface invert depth surveys and authority review remain mandatory.",
+    }
+
+
+@router.get("/projects/{project_id}/passport")
+def get_presubmission_passport(project_id: str):
+    """Generate a tamper-evident SHA-256 Pre-Submission Readiness Passport (bilingual EN/AR)."""
+    with _db() as db:
+        proj = _require_project(db, project_id)
+        rev_id = proj["active_revision_id"]
+        revs = [dict(r) for r in db.execute("SELECT * FROM v2_revisions WHERE project_id=? ORDER BY created_at", (project_id,)).fetchall()]
+        active = next((r for r in revs if r["id"] == rev_id), None)
+        base = next((r for r in revs if r.get("is_baseline")), revs[0] if revs else None)
+        findings = [dict(r) for r in db.execute("SELECT * FROM v2_findings WHERE project_id=? AND revision_id=?", (project_id, rev_id or "")).fetchall()]
+        docs = [dict(r) for r in db.execute("SELECT id, title, revision_id, discipline, role, page_count FROM v2_documents WHERE project_id=?", (project_id,)).fetchall()]
+
+    def _sha(obj: Any) -> str:
+        raw = json.dumps(obj, sort_keys=True, default=str).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    geom_hash = _sha(active["site_geometry"] if active else {})
+    base_hash = _sha(base["site_geometry"] if base else {})
+    findings_hash = _sha([{k: f.get(k) for k in ("id", "title", "verification_status", "source_document_name", "source_page", "engineer_note")} for f in findings])
+    docs_hash = _sha(docs)
+
+    open_findings = [f for f in findings if f.get("verification_status") != "resolved_by_engineer"]
+    resolved_findings = [f for f in findings if f.get("verification_status") == "resolved_by_engineer"]
+
+    if not active:
+        readiness = "pending_baseline"
+        readiness_ar = "بانتظار رفع المخطط الأساسي"
+    elif open_findings:
+        readiness = "action_required"
+        readiness_ar = "يتطلب مراجعة واستكمال الملاحظات قبل التقديم"
+    else:
+        readiness = "ready_for_submission_check"
+        readiness_ar = "جاهز للتدقيق النهائي قبل التقديم للجهات المختصة"
+
+    manifest = {
+        "schema": "plotline.dubai.passport.v1",
+        "project_id": project_id,
+        "project_name": proj["name"],
+        "baseline_revision": base["revision_code"] if base else None,
+        "active_revision": active["revision_code"] if active else None,
+        "readiness": readiness,
+        "hashes": {
+            "active_geometry_sha256": geom_hash,
+            "baseline_geometry_sha256": base_hash,
+            "findings_state_sha256": findings_hash,
+            "document_register_sha256": docs_hash,
+        },
+        "counts": {
+            "documents": len(docs),
+            "findings_total": len(findings),
+            "findings_open": len(open_findings),
+            "findings_resolved": len(resolved_findings),
+        },
+    }
+    bundle_sha = _sha(manifest)
+
+    return {
+        **manifest,
+        "bundle_sha256": bundle_sha,
+        "short_code": f"DXB-{bundle_sha[:12].upper()}",
+        "generated_at": _now(),
+        "bilingual": {
+            "en": {
+                "title": "Dubai Pre-Submission Engineering Readiness Passport",
+                "subtitle": "Upstream verification manifest prior to Dubai Municipality Single Window / AI Permitting intake",
+                "verdict": readiness.replace("_", " ").upper(),
+                "disclaimer": "Preliminary engineering consistency manifest — NOT an official RTA, DEWA, or Dubai Municipality approval.",
+            },
+            "ar": {
+                "title": "جواز جاهزية المخططات الهندسية قبل التقديم — دبي",
+                "subtitle": "وثيقة تحقق مبدئية لتطابق المخططات والموافقات قبل التقديم عبر النافذة الموحدة لبلدية دبي",
+                "verdict": readiness_ar,
+                "disclaimer": "تقرير تحقق هندسي مبدئي — لا يُعد موافقة رسمية أو شهادة عدم ممانعة من هيئة الطرق أو هيئة كهرباء ومياه دبي أو بلدية دبي.",
+            },
+        },
+        "regulatory_anchors": [r["id"] for r in list_regulatory_references()["references"]],
+    }
+
+
+@router.get("/projects/{project_id}/neighbor-radar")
+def get_neighbor_collision_radar(
+    project_id: str,
+    neighbor_driveway_x_m: float = Query(default=6.0, ge=2.0, le=56.0),
+    neighbor_width_m: float = Query(default=6.0, ge=3.0, le=12.0),
+    min_kerb_spacing_m: float = Query(default=12.0, ge=4.0, le=30.0),
+):
+    """Right-of-Way Neighbor Collision Radar (Administrative Resolution No. 273 of 2025)."""
+    with _db() as db:
+        proj = _require_project(db, project_id)
+        rev_id = proj["active_revision_id"]
+        if not rev_id:
+            return {"project_id": project_id, "revision_id": None, "alerts": [], "status": "pending_baseline"}
+        rev = db.execute("SELECT * FROM v2_revisions WHERE project_id=? AND id=?", (project_id, rev_id)).fetchone()
+        if not rev:
+            raise HTTPException(404, "Active revision not found.")
+        geom = json.loads(rev["site_geometry"] or "{}")
+
+    pb = _bounds_from_geojson(geom.get("plot_boundary"))
+    dv = _bounds_from_geojson(geom.get("driveway"))
+    if not pb or not dv:
+        return {"project_id": project_id, "revision_id": rev_id, "alerts": [], "status": "insufficient_evidence"}
+
+    min_x, min_y, max_x, max_y = pb
+    plot_w = max_x - min_x
+    plot_a_dv_center = (dv[0] + dv[2]) / 2.0
+    plot_a_dv_width = dv[2] - dv[0]
+    plot_a_east_edge = dv[2]
+
+    # Adjacent East Plot B sits immediately at x = max_x .. max_x + 50m on the same public road frontage
+    plot_b_origin_x = max_x
+    plot_b_dv_global_center = plot_b_origin_x + neighbor_driveway_x_m
+    plot_b_west_edge = plot_b_dv_global_center - neighbor_width_m / 2.0
+    edge_to_edge_gap_m = round(plot_b_west_edge - plot_a_east_edge, 2)
+    center_to_center_m = round(plot_b_dv_global_center - plot_a_dv_center, 2)
+
+    alerts: list[dict[str, Any]] = []
+    if edge_to_edge_gap_m < min_kerb_spacing_m:
+        alerts.append({
+            "severity": "high" if edge_to_edge_gap_m < 6.0 else "medium",
+            "code": "ROW-KERB-SPACING",
+            "authority": "RTA (Right-of-Way)",
+            "title": f"Adjacent kerb-cut spacing is {edge_to_edge_gap_m:.1f} m (below {min_kerb_spacing_m:.0f} m corridor check)",
+            "detail": (
+                f"Plot A driveway right edge ({plot_a_east_edge:.1f} m) and Adjacent Plot B driveway left edge "
+                f"({plot_b_west_edge:.1f} m) leave only {edge_to_edge_gap_m:.1f} m of uninterrupted public pavement "
+                f"along the shared right-of-way (Admin. Res. No. 273 of 2025 coordination check)."
+            ),
+        })
+
+    # Check shared utility corridor excavation window near the party boundary
+    elec_b = _bounds_from_geojson(geom.get("electrical_corridor"))
+    if elec_b and abs(plot_b_west_edge - elec_b[2]) < 15.0:
+        alerts.append({
+            "severity": "medium",
+            "code": "ROW-SHARED-TRENCH",
+            "authority": "DEWA + RTA Joint Excavation",
+            "title": "Overlapping 11kV / road-frontage excavation zone near plot boundary",
+            "detail": (
+                "Both plots interface with the public pavement near the shared eastern boundary. "
+                "Coordinate joint RTA/DEWA excavation windows to avoid double trenching."
+            ),
+        })
+
+    return {
+        "project_id": project_id,
+        "revision_id": rev_id,
+        "regulation_ref": "REG-DXB-273-2025",
+        "status": "collision_risk" if any(a["severity"] == "high" for a in alerts) else ("coordination_advised" if alerts else "clear"),
+        "plot_a": {
+            "name": proj["name"],
+            "min_x": min_x,
+            "max_x": max_x,
+            "width_m": round(plot_w, 2),
+            "driveway_center_x_m": round(plot_a_dv_center, 2),
+            "driveway_width_m": round(plot_a_dv_width, 2),
+        },
+        "plot_b": {
+            "name": "Adjacent Plot B (Simulated East Neighbor)",
+            "min_x": plot_b_origin_x,
+            "max_x": plot_b_origin_x + 50.0,
+            "driveway_local_x_m": neighbor_driveway_x_m,
+            "driveway_global_center_x_m": round(plot_b_dv_global_center, 2),
+            "driveway_width_m": neighbor_width_m,
+        },
+        "edge_to_edge_gap_m": edge_to_edge_gap_m,
+        "center_to_center_m": center_to_center_m,
+        "min_kerb_spacing_m": min_kerb_spacing_m,
+        "alerts": alerts,
+        "disclaimer": "Synthetic adjacent-plot corridor check for right-of-way coordination planning. Verify against official Dubai GIS / RTA permits.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stale NOC / Letter Reference Scanner (Rule 5 of Dubai Brief) &
+# Interactive Pilot Proof Scorecard (Page 3 of Dubai Brief)
+# ---------------------------------------------------------------------------
+
+_REV_TOKEN_RE = re.compile(r"\b(?:REV[-\s]?0*\d+[A-Z]?|R0*\d+[A-Z]?|revision\s+[A-Z0-9-]+)\b", re.I)
+_DRAWING_TOKEN_RE = re.compile(r"\b(?:A|R|W|E|S|M)-\d{2,4}\b", re.I)
+
+
+def _scan_pages_against_active(pages: list[tuple[int, str]], active_code: str, baseline_code: str | None) -> dict[str, Any]:
+    active_norm = (active_code or "").strip().upper()
+    base_norm = (baseline_code or "").strip().upper()
+    matches: list[dict[str, Any]] = []
+    stale_hits: list[dict[str, Any]] = []
+    current_hits: list[dict[str, Any]] = []
+
+    for page_no, page_text in pages:
+        for line in (page_text or "").splitlines():
+            clean = line.strip()
+            if not clean:
+                continue
+            revs = [m.group(0).strip() for m in _REV_TOKEN_RE.finditer(clean)]
+            drawings = [m.group(0).strip().upper() for m in _DRAWING_TOKEN_RE.finditer(clean)]
+            if not revs and not drawings:
+                continue
+            authority = "DEWA (Utilities)" if re.search(r"\b(dewa|water|11\s*kv|electric|cable|dn300|utility)\b", clean, re.I) else (
+                "RTA (Roads & Right-of-Way)" if re.search(r"\b(rta|road|driveway|kerb|pavement|traffic|crossing|right-of-way)\b", clean, re.I) else
+                "Dubai Municipality / Project Engineer"
+            )
+            for rev in (revs or ["(no revision number)"]):
+                rev_norm = re.sub(r"\s+", "-", rev.upper()).replace("REVISION-", "REV-")
+                is_active = bool(active_norm and (rev_norm == active_norm or active_norm in rev_norm))
+                is_stale = bool(
+                    revs
+                    and active_norm
+                    and not is_active
+                    and (base_norm and (rev_norm == base_norm or base_norm in rev_norm) or rev_norm != active_norm)
+                )
+                hit = {
+                    "page": page_no,
+                    "excerpt": clean[:240],
+                    "cited_revision": rev,
+                    "drawings": drawings,
+                    "active_revision": active_code,
+                    "status": "stale" if is_stale else ("matches_active" if is_active else "check_manually"),
+                    "authority": authority,
+                }
+                matches.append(hit)
+                if is_stale:
+                    stale_hits.append(hit)
+                elif is_active:
+                    current_hits.append(hit)
+
+    if stale_hits:
+        verdict = "stale_reference_detected"
+        first = stale_hits[0]
+        plain = (
+            f"Watch out: this document cites older revision '{first['cited_revision']}' (page {first['page']}), "
+            f"but your active plan is '{active_code}'. Ask {first['authority']} whether the earlier approval still covers the new plan."
+        )
+    elif current_hits:
+        verdict = "matches_active_revision"
+        plain = f"This document explicitly references your active revision '{active_code}'. Confirm any conditions with the engineer before closing."
+    else:
+        verdict = "uncertain_manual_check_required"
+        plain = (
+            f"No clear drawing or revision number was matched against '{active_code}'. "
+            "Have the project engineer verify manually whether this paperwork still covers the updated design."
+        )
+
+    return {
+        "verdict": verdict,
+        "active_revision": active_code,
+        "baseline_revision": baseline_code,
+        "stale_count": len(stale_hits),
+        "current_count": len(current_hits),
+        "matches": matches[:25],
+        "plain_english": plain,
+        "disclaimer": "Automated reference check only. Only the responsible authority can confirm whether an earlier NOC still applies.",
+    }
+
+
+class ScanLetterBody(BaseModel):
+    text: str = Field(min_length=3, max_length=30000)
+    document_name: str = Field(default="Pasted NOC / Letter", max_length=160)
+
+
+@router.post("/projects/{project_id}/scan-letter")
+def scan_letter_text(project_id: str, body: ScanLetterBody):
+    with _db() as db:
+        proj = _require_project(db, project_id)
+        revs = [dict(r) for r in db.execute("SELECT id, revision_code, is_baseline FROM v2_revisions WHERE project_id=?", (project_id,)).fetchall()]
+        active = next((r for r in revs if r["id"] == proj["active_revision_id"]), None)
+        base = next((r for r in revs if r.get("is_baseline")), revs[0] if revs else None)
+    active_code = active["revision_code"] if active else (proj["active_revision_id"] or "REV-07")
+    base_code = base["revision_code"] if base else None
+    result = _scan_pages_against_active([(1, body.text)], active_code, base_code)
+    result["document_name"] = body.document_name
+    return result
+
+
+@router.post("/projects/{project_id}/scan-letter-pdf")
+def scan_letter_pdf(project_id: str, file: UploadFile):
+    raw = file.file.read(15 * 1024 * 1024 + 1)
+    if len(raw) > 15 * 1024 * 1024 or not raw.startswith(b"%PDF-"):
+        raise HTTPException(422, "Upload an unencrypted PDF up to 15 MB.")
+    pages: list[tuple[int, str]] = []
+    try:
+        with pymupdf.open(stream=raw, filetype="pdf") as pdf:
+            if pdf.needs_pass or len(pdf) < 1:
+                raise ValueError("Encrypted or empty PDF")
+            for idx, page in enumerate(pdf, 1):
+                if idx > 40:
+                    break
+                pages.append((idx, page.get_text() or ""))
+    except Exception as exc:
+        raise HTTPException(422, "Could not read PDF text. Check encryption or integrity.") from exc
+    with _db() as db:
+        proj = _require_project(db, project_id)
+        revs = [dict(r) for r in db.execute("SELECT id, revision_code, is_baseline FROM v2_revisions WHERE project_id=?", (project_id,)).fetchall()]
+        active = next((r for r in revs if r["id"] == proj["active_revision_id"]), None)
+        base = next((r for r in revs if r.get("is_baseline")), revs[0] if revs else None)
+    active_code = active["revision_code"] if active else (proj["active_revision_id"] or "REV-07")
+    base_code = base["revision_code"] if base else None
+    result = _scan_pages_against_active(pages, active_code, base_code)
+    result["document_name"] = Path(file.filename or "Uploaded-Letter.pdf").name[:160]
+    result["pages_scanned"] = len(pages)
+    return result
+
+
+class PilotIssueLabel(BaseModel):
+    key: str
+    title: str = ""
+    important: bool = True
+    expected_status: Literal["open", "resolved"] = "open"
+
+
+class PilotScoreBody(BaseModel):
+    minutes: float = Field(default=4.2, ge=0.1, le=600.0)
+    manual_baseline_minutes: float = Field(default=45.0, ge=1.0, le=1200.0)
+    issues: list[PilotIssueLabel] = Field(default_factory=list)
+
+
+@router.post("/projects/{project_id}/pilot-score")
+def score_pilot_evaluation(project_id: str, body: PilotScoreBody):
+    """Score Plotline findings against an independent engineer's checklist (Page 3 of Dubai Brief)."""
+    with _db() as db:
+        proj = _require_project(db, project_id)
+        rev_id = proj["active_revision_id"] or ""
+        findings = [
+            dict(r)
+            for r in db.execute(
+                "SELECT * FROM v2_findings WHERE project_id=? AND revision_id=?",
+                (project_id, rev_id),
+            ).fetchall()
+        ]
+
+    # Map current findings by id, discipline, and normalized title keywords
+    def _finding_label(f: dict[str, Any]) -> str:
+        return str(f.get("title") or f.get("original_condition") or f.get("condition_id") or f["id"])
+
+    def _match_finding(label: PilotIssueLabel) -> dict[str, Any] | None:
+        k = label.key.strip().lower()
+        t = (label.title or "").strip().lower()
+        for f in findings:
+            blob = " ".join(str(v) for v in f.values() if v is not None).lower()
+            if f["id"].lower() == k or (f.get("discipline") or "").lower() == k or (f.get("condition_id") or "").lower() == k:
+                return f
+            if k and k in blob:
+                return f
+            if t and any(tok in blob for tok in ("driveway", "water", "accessible", "electrical", "emergency") if tok in t):
+                return f
+        return None
+
+    # If user didn't pass custom labels, build a transparent synthetic demonstration checklist from active findings
+    eval_labels = body.issues
+    is_preset = False
+    if not eval_labels:
+        is_preset = True
+        eval_labels = [
+            PilotIssueLabel(
+                key=f["id"],
+                title=_finding_label(f),
+                important=True,
+                expected_status="resolved" if f["verification_status"] == "resolved_by_engineer" else "open",
+            )
+            for f in findings
+        ]
+
+    missed_important = 0
+    incorrectly_cleared = 0
+    breakdown: list[dict[str, Any]] = []
+
+    for item in eval_labels:
+        matched = _match_finding(item)
+        app_status = "missing" if not matched else ("resolved" if matched["verification_status"] == "resolved_by_engineer" else "open")
+        is_missed = item.important and app_status == "missing"
+        is_wrong_clear = item.expected_status == "open" and app_status == "resolved"
+        if is_missed:
+            missed_important += 1
+        if is_wrong_clear:
+            incorrectly_cleared += 1
+        breakdown.append({
+            "key": item.key,
+            "title": item.title or (_finding_label(matched) if matched else item.key),
+            "important": item.important,
+            "expected_status": item.expected_status,
+            "plotline_status": app_status,
+            "outcome": "missed" if is_missed else ("incorrectly_cleared" if is_wrong_clear else "matched"),
+        })
+
+    time_saved_min = round(max(0.0, body.manual_baseline_minutes - body.minutes), 1)
+    speedup = round(body.manual_baseline_minutes / max(body.minutes, 0.1), 1)
+
+    return {
+        "project_id": project_id,
+        "revision_id": rev_id,
+        "is_synthetic_preset": is_preset,
+        "important_issues_missed": missed_important,
+        "issues_incorrectly_cleared": incorrectly_cleared,
+        "minutes_to_review": round(body.minutes, 1),
+        "manual_baseline_minutes": round(body.manual_baseline_minutes, 1),
+        "minutes_saved": time_saved_min,
+        "speedup_factor": speedup,
+        "total_expected_issues": len(eval_labels),
+        "breakdown": breakdown,
+        "note": (
+            "Synthetic walkthrough score from current project state. Real pilot proof requires an anonymized Dubai consultancy pack and timed engineer review."
+            if is_preset
+            else "Scored against supplied independent engineer labels."
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Plotline Copilot Chat, PNG/JPEG Analyzer, Dubai Red-Cloud Diff & Pack Intake
+# ---------------------------------------------------------------------------
+
+class CopilotChatBody(BaseModel):
+    message: str = Field(min_length=1, max_length=3000)
+    history: list[dict[str, str]] = Field(default_factory=list)
+    provider: Literal["deterministic_fallback", "deepseek", "groq", "gemini"] = "deterministic_fallback"
+    lang: Literal["en", "ar"] = "en"
+    attach_sheet_id: str | None = None
+
+
+class RedCloudDiffBody(BaseModel):
+    baseline: str
+    current: str
+    max_clouds: int = Field(default=12, ge=1, le=30)
+
+
+@router.post("/projects/{project_id}/chat")
+def copilot_chat(project_id: str, body: CopilotChatBody):
+    from .vision_and_chat import run_copilot_chat
+
+    with _db() as db:
+        proj = dict(_require_project(db, project_id))
+        active_rev = proj.get("active_revision_id")
+        baseline_rev = proj.get("baseline_revision_id")
+        revs = [dict(r) for r in db.execute(
+            "SELECT * FROM v2_revisions WHERE project_id=? ORDER BY created_at",
+            (project_id,),
+        ).fetchall()]
+        active_code = next((r["revision_code"] for r in revs if r["id"] == active_rev), active_rev)
+        baseline_code = next((r["revision_code"] for r in revs if r.get("is_baseline")), baseline_rev)
+
+        findings_rows = [dict(r) for r in db.execute(
+            "SELECT * FROM v2_findings WHERE project_id=? AND revision_id=? ORDER BY id",
+            (project_id, active_rev or ""),
+        ).fetchall()]
+        cond_map = {
+            r["id"]: dict(r)
+            for r in db.execute("SELECT * FROM v2_conditions WHERE project_id=?", (project_id,)).fetchall()
+        }
+        open_findings = []
+        for f in findings_rows:
+            if f.get("verification_status") == "resolved_by_engineer":
+                continue
+            cond = cond_map.get(f.get("condition_id") or "", {})
+            label = f.get("title") or cond.get("title") or f.get("summary") or f.get("condition_id") or f["id"]
+            disc = f.get("discipline") or cond.get("discipline") or "general"
+            reason = f.get("reason_for_reassessment") or f.get("explanation") or ""
+            open_findings.append({
+                "id": f["id"],
+                "title": label,
+                "discipline": disc,
+                "status": f.get("verification_status", "open"),
+                "reason": reason,
+            })
+
+        sheet_rows = db.execute(
+            "SELECT id, payload FROM project_records WHERE project_id=? AND kind='drawing' ORDER BY updated_at DESC",
+            (project_id,),
+        ).fetchall()
+        saved_sheets: list[str] = []
+        attached_image_b64: str | None = None
+        for sr_row in sheet_rows:
+            try:
+                p = json.loads(sr_row[1])
+                saved_sheets.append(p.get("title", sr_row[0]))
+                if body.attach_sheet_id and sr_row[0] == body.attach_sheet_id:
+                    attached_image_b64 = p.get("image")
+            except Exception:
+                pass
+
+        # Gather citations from findings / documents
+        citations: list[dict[str, Any]] = []
+        docs = [dict(r) for r in db.execute(
+            "SELECT * FROM v2_documents WHERE project_id=? LIMIT 8",
+            (project_id,),
+        ).fetchall()]
+        stale_docs = [
+            d for d in docs
+            if d.get("referenced_revision") and active_code and d["referenced_revision"] != active_code
+        ]
+        for d in docs[:6]:
+            citations.append({
+                "doc_id": d["id"],
+                "title": d["title"],
+                "page": 1,
+                "label": f"{d['title']} ({d.get('referenced_revision') or 'ref'})",
+            })
+
+    # Pull changes & community impact safely if active revision has geometry
+    changes_list: list[dict[str, Any]] = []
+    impact_summary: dict[str, str] = {}
+    try:
+        chg = get_changes(project_id)
+        for ch in chg.get("changes", [])[:8]:
+            changes_list.append({
+                "element": ch.get("element_name") or ch.get("element_id"),
+                "undeclared": bool(ch.get("undeclared")),
+                "summary": ch.get("summary") or ch.get("description") or "",
+            })
+    except Exception:
+        pass
+    try:
+        imp = get_community_impact(project_id)
+        for key in ("pedestrian_connectivity", "accessibility", "utilities", "emergency_access"):
+            blk = imp.get(key)
+            if isinstance(blk, dict):
+                impact_summary[key.replace("_", " ").title()] = f"{blk.get('status', '')} — {blk.get('summary', '')}"
+    except Exception:
+        pass
+
+    ctx = {
+        "project_id": project_id,
+        "project_name": proj["name"],
+        "location": proj.get("location", ""),
+        "active_revision": active_code,
+        "baseline_revision": baseline_code,
+        "changes": changes_list,
+        "open_findings": open_findings,
+        "stale_documents": stale_docs,
+        "saved_sheets": saved_sheets,
+        "impact_summary": impact_summary,
+        "citations": citations,
+    }
+    return run_copilot_chat(
+        ctx=ctx,
+        message=body.message,
+        history=body.history,
+        provider=body.provider,
+        lang=body.lang,
+        attached_image_b64=attached_image_b64,
+    )
+
+
+@router.post("/projects/{project_id}/analyze-image")
+async def analyze_image_endpoint(
+    project_id: str,
+    file: UploadFile = File(...),
+    provider: str = Form("auto"),
+    page_number: int = Form(1),
+):
+    from .vision_and_chat import analyze_drawing_image
+
+    with _db() as db:
+        _require_project(db, project_id)
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "Uploaded file is empty.")
+    try:
+        return analyze_drawing_image(data, file.filename or "drawing.png", provider=provider, page_number=page_number)
+    except Exception as exc:
+        raise HTTPException(422, f"Unable to analyze drawing image: {exc}") from exc
+
+
+@router.post("/projects/{project_id}/red-cloud-export")
+def red_cloud_export(project_id: str, body: RedCloudDiffBody):
+    from .vision_and_chat import generate_red_cloud_diff
+
+    if body.baseline == body.current:
+        raise HTTPException(422, "Select two different sheets to generate a Red-Cloud diff.")
+    with _db() as db:
+        _require_project(db, project_id)
+        sheets = {
+            r[0]: json.loads(r[1])
+            for r in db.execute(
+                "SELECT id, payload FROM project_records WHERE project_id=? AND kind='drawing' AND id IN (?,?)",
+                (project_id, body.baseline, body.current),
+            )
+        }
+    if len(sheets) != 2:
+        raise HTTPException(404, "Selected sheets were not found in this project.")
+    try:
+        current = sheets[body.current]
+        manual = None
+        if current.get("reference") == body.baseline and current.get("registration"):
+            try:
+                manual = json.loads(current["registration"])
+            except (ValueError, TypeError):
+                manual = None
+        return generate_red_cloud_diff(
+            sheets[body.baseline],
+            current,
+            max_clouds=body.max_clouds,
+            manual=manual,
+        )
+    except Exception as exc:
+        from .sheet_review import ALIGN
+        raise HTTPException(422, ALIGN if str(exc) == ALIGN else f"Red-cloud generation failed: {exc}") from exc
+
+
+@router.post("/projects/{project_id}/pack-intake")
+async def pack_intake(project_id: str, files: list[UploadFile] = File(...)):
+    from .vision_and_chat import scan_submission_pack
+
+    with _db() as db:
+        proj = dict(_require_project(db, project_id))
+        active_rev = proj.get("active_revision_id")
+        baseline_rev = proj.get("baseline_revision_id")
+        revs = [dict(r) for r in db.execute(
+            "SELECT id, revision_code FROM v2_revisions WHERE project_id=?", (project_id,)
+        ).fetchall()]
+        active_code = next((r["revision_code"] for r in revs if r["id"] == active_rev), active_rev or "R02")
+        baseline_code = next((r["revision_code"] for r in revs if r["id"] == baseline_rev), baseline_rev)
+
+    loaded: list[tuple[str, bytes]] = []
+    for f in files[:20]:
+        content = await f.read()
+        if content:
+            loaded.append((f.filename or "document", content))
+    if not loaded:
+        raise HTTPException(400, "No readable files were uploaded.")
+    return scan_submission_pack(loaded, active_revision=active_code, baseline_revision=baseline_code)
+
+
+@router.get("/projects/{project_id}/export-bundle")
+def export_presubmission_bundle(project_id: str):
+    from fastapi.responses import Response
+    from .vision_and_chat import build_presubmission_bundle, generate_red_cloud_diff
+
+    passport_data = get_presubmission_passport(project_id)
+    with _db() as db:
+        proj = dict(_require_project(db, project_id))
+        active_rev = proj.get("active_revision_id") or ""
+        revs = [dict(r) for r in db.execute(
+            "SELECT * FROM v2_revisions WHERE project_id=?", (project_id,)
+        ).fetchall()]
+        active_code = next((r["revision_code"] for r in revs if r["id"] == active_rev), active_rev or "R01")
+
+        findings_rows = [dict(r) for r in db.execute(
+            "SELECT * FROM v2_findings WHERE project_id=? AND revision_id=? ORDER BY id",
+            (project_id, active_rev),
+        ).fetchall()]
+        cond_map = {
+            r["id"]: dict(r)
+            for r in db.execute("SELECT * FROM v2_conditions WHERE project_id=?", (project_id,)).fetchall()
+        }
+        enriched_findings = []
+        for f in findings_rows:
+            cond = cond_map.get(f.get("condition_id") or "", {})
+            enriched_findings.append({
+                **f,
+                "title": f.get("title") or cond.get("title") or f.get("condition_id") or f["id"],
+                "discipline": f.get("discipline") or cond.get("discipline") or "general",
+            })
+
+        sheet_rows = db.execute(
+            "SELECT id, payload FROM project_records WHERE project_id=? AND kind='drawing' ORDER BY updated_at ASC",
+            (project_id,),
+        ).fetchall()
+
+    red_cloud_b64: str | None = None
+    if len(sheet_rows) >= 2:
+        try:
+            base_rec = json.loads(sheet_rows[0][1])
+            curr_rec = json.loads(sheet_rows[-1][1])
+            manual = None
+            if curr_rec.get("reference") == sheet_rows[0][0] and curr_rec.get("registration"):
+                manual = json.loads(curr_rec["registration"])
+            diff = generate_red_cloud_diff(base_rec, curr_rec, max_clouds=12, manual=manual)
+            red_cloud_b64 = diff.get("image")
+        except Exception:
+            red_cloud_b64 = None
+
+    zip_bytes = build_presubmission_bundle(
+        project_name=proj["name"],
+        project_id=project_id,
+        active_code=active_code,
+        passport_data=passport_data,
+        findings=enriched_findings,
+        red_cloud_png_b64=red_cloud_b64,
+    )
+    safe_id = re.sub(r"[^A-Za-z0-9_-]+", "_", project_id)
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="Plotline_Dubai_Bundle_{safe_id}.zip"'},
+    )
+
+
+
